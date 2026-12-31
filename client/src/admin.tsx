@@ -728,7 +728,7 @@ function RoleEditor({
                       <Field label="模型（手动填写，provider/model）">
                         <input aria-label="模型手动填写" className={inputCls} value={modelValue}
                           onChange={(e) => setModelValue(e.target.value)}
-                          placeholder="比如：my-provider/my-model" />
+                          placeholder="比如：console-agentrouter/deepseek-v4.1-flash" />
                       </Field>
                     )}
                     {modelValue !== "" && (
@@ -819,7 +819,7 @@ export function ServersPage() {
         <div className="rounded-xl border border-dashed border-[var(--border)] p-6 text-sm leading-6 text-[var(--dim)] sm:p-10">
           <p className="text-base font-medium text-[var(--text)]">还没有 OpenCode 服务器</p>
           <p className="mt-2">
-            添加前确认三件事（服务器上需已安装并启动 OpenCode）：
+            你已经在 8G 服务器装了 OpenCode v2.7.0。添加前确认三件事：
           </p>
           <ul className="mt-1 list-disc space-y-1 pl-5">
             <li>服务器已启动并设了固定密码（启动时设 <code>OPENCODE_SERVER_PASSWORD</code>，用户名固定是 opencode）；没设的话重启后密码会变。</li>
@@ -886,7 +886,7 @@ const ServerCard = memo(function ServerCard({
   return (
     <article className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="font-semibold">{srv.name}</h3>
+        <h3 className="min-w-0 font-semibold break-words">{srv.name}</h3>
         <Badge text={srv.enabled ? "已启用" : "已停用"} status={srv.enabled ? "done" : "idle"} />
         {!srv.hasPassword && <Badge text="待填写密码" status="waiting_approval" />}
         {srv.version && <Badge text={`OpenCode ${srv.version}`} status="running" />}
@@ -1030,7 +1030,7 @@ function ServerEditor({
       <div className="space-y-4">
         <Field label="服务器名称">
           <input aria-label="服务器名称" className={inputCls} value={name} {...FIELDS.saveServer.name}
-            onChange={(e) => setName(e.target.value)} placeholder="比如：我的 OpenCode 服务器" />
+            onChange={(e) => setName(e.target.value)} placeholder="比如：8G 服务器" />
         </Field>
         <Field label="服务器地址"
           hint="只填到域名/IP 和端口，不要带 /api。空间后端在云端，要填能公网连到的地址（建议 HTTPS 反代或隧道），不要填 127.0.0.1。">

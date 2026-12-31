@@ -351,7 +351,13 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
                         : "border-[var(--border)] bg-[var(--surface)]"}`
                 }`}
               >
-                <GripVertical size={14} aria-hidden className="shrink-0 cursor-grab text-[var(--dim)] lg:mt-1.5" />
+                {/* 第一行同高对齐：手柄/群名行/图钉/菜单都是 28px 高（lg），
+                    中心线一致；徽章与最近消息在群名下方另起行，不与群名抢宽度。
+                    群名必须是独立的 truncate 元素：裸文本在 flex 里中文
+                    min-content 只有一个字宽，会被徽章挤成逐字竖排。 */}
+                <span className="flex h-7 shrink-0 items-center">
+                  <GripVertical size={14} aria-hidden className="cursor-grab text-[var(--dim)]" />
+                </span>
                 <button
                   type="button"
                   onClick={() => {
@@ -360,20 +366,29 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
                   }}
                   aria-pressed={g.id === activeId}
                   aria-label={`打开群 ${g.name}${g.pinned ? "（已置顶）" : ""}`}
-                  className="min-h-8 min-w-0 flex-1 px-1 py-1 text-left text-sm lg:min-h-9"
+                  className="min-h-8 min-w-0 flex-1 px-1 py-1 text-left text-sm lg:min-h-0"
                 >
-                  <span className="flex items-center gap-2 font-medium whitespace-nowrap lg:whitespace-normal">
-                    {g.name}
+                  <span className="flex h-5 min-w-0 items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate leading-5 font-medium" title={g.name}>{g.name}</span>
                     {g.pinned && (
-                      <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 text-xs font-medium text-[var(--accent)]">
+                      <span className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 text-xs leading-none font-medium whitespace-nowrap text-[var(--accent)]">
                         <Pin size={11} aria-hidden fill="currentColor" />置顶
                       </span>
                     )}
-                    {g.isExample && <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--surface-2)] px-1.5 text-xs leading-none text-[var(--dim)]">示例</span>}
-                    {g.autoAccept && <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--ok)]/15 px-1.5 text-xs leading-none font-medium text-[var(--ok)]">自动验收</span>}
-                    {g.activeTasks > 0 && <Badge text={`${g.activeTasks} 在办`} status="running" />}
+                    {/* 手机横向群条宽度随内容走、横向滚动，徽章可与群名同行；
+                        桌面窄侧栏宽度固定，徽章改到下方一行（见下） */}
+                    {g.isExample && <span className="inline-flex h-5 shrink-0 items-center rounded bg-[var(--surface-2)] px-1.5 text-xs leading-none whitespace-nowrap text-[var(--dim)] lg:hidden">示例</span>}
+                    {g.autoAccept && <span className="inline-flex h-5 shrink-0 items-center rounded bg-[var(--ok)]/15 px-1.5 text-xs leading-none font-medium whitespace-nowrap text-[var(--ok)] lg:hidden">自动验收</span>}
+                    {g.activeTasks > 0 && <span className="shrink-0 lg:hidden"><Badge text={`${g.activeTasks} 在办`} status="running" /></span>}
                   </span>
-                  <span className="mt-1 hidden text-xs text-[var(--dim)] lg:line-clamp-2">
+                  {(g.isExample || g.autoAccept || g.activeTasks > 0) && (
+                    <span className="mt-1.5 hidden flex-wrap items-center gap-1.5 lg:flex">
+                      {g.isExample && <span className="inline-flex h-5 shrink-0 items-center rounded bg-[var(--surface-2)] px-1.5 text-xs leading-none whitespace-nowrap text-[var(--dim)]">示例</span>}
+                      {g.autoAccept && <span className="inline-flex h-5 shrink-0 items-center rounded bg-[var(--ok)]/15 px-1.5 text-xs leading-none font-medium whitespace-nowrap text-[var(--ok)]">自动验收</span>}
+                      {g.activeTasks > 0 && <Badge text={`${g.activeTasks} 在办`} status="running" />}
+                    </span>
+                  )}
+                  <span className="mt-1.5 hidden text-xs leading-4 break-words text-[var(--dim)] lg:line-clamp-2">
                     {g.lastMessage || g.goal || "还没有消息"}
                   </span>
                 </button>
@@ -384,7 +399,7 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
                   title={g.pinned ? "取消置顶" : "置顶"}
                   disabled={reorder.isPending}
                   onClick={() => togglePin(g.id)}
-                  className={`shrink-0 rounded-full px-1.5 ${g.pinned ? "text-[var(--accent)]" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+                  className={`flex h-9 min-h-9 shrink-0 items-center justify-center rounded-full px-1.5 lg:h-7 lg:min-h-7 ${g.pinned ? "text-[var(--accent)]" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
                 >
                   <Pin size={15} aria-hidden fill={g.pinned ? "currentColor" : "none"} />
                 </button>
@@ -400,7 +415,7 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
                       y: Math.max(8, Math.min(r.bottom + 4, window.innerHeight - 180)),
                     });
                   }}
-                  className="shrink-0 rounded-full px-1 text-[var(--dim)] hover:text-[var(--text)]"
+                  className="flex h-9 min-h-9 shrink-0 items-center justify-center rounded-full px-1 text-[var(--dim)] hover:text-[var(--text)] lg:h-7 lg:min-h-7"
                 >
                   <MoreVertical size={15} aria-hidden />
                 </button>
