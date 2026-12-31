@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { friendlyError, isOutcomeUnknown } from "./action-timeout";
+import { toast } from "./toast";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 
@@ -129,7 +130,6 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
   });
   const [groupId, setGroupId] = useState<number | null>(null);
   const [editing, setEditing] = useState<null | { id: number | null }>(null);
-  const [notice, setNotice] = useState("");
   const activeId = groupId ?? groups.data?.groups[0]?.id ?? null;
 
   const group = useQuery({
@@ -164,7 +164,6 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
   // 桌面鼠标拖拽（移动阈值区分点击），手机长按后拖拽（长按前滑动照常横滚列表）；
   // 置顶群在最前成区，同区内可拖拽，非置顶不能拖进置顶区。顺序乐观更新，
   // 保存失败回滚并提示；不重置当前群、草稿与滚动。
-  const [orderError, setOrderError] = useState("");
   const [menu, setMenu] = useState<{ id: number; x: number; y: number } | null>(null);
   const [dragUi, setDragUi] = useState<{ id: number; dx: number; dy: number; dropIndex: number } | null>(null);
   const [pressingId, setPressingId] = useState<number | null>(null);
@@ -180,9 +179,8 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
     mutationFn: (items: { id: number; pinned: boolean }[]) => api.reorderGroups({ items }),
     onError: (e, _items, prev) => {
       if (prev) queryClient.setQueryData(["groups"], prev);
-      setOrderError(`排序保存失败，已恢复原顺序：${friendlyError(e)}`);
+      toast.error(`排序保存失败，已恢复原顺序：${friendlyError(e)}`);
     },
-    onSuccess: () => setOrderError(""),
   });
 
   const applyOrder = useCallback((next: GroupSummary[]) => {
@@ -323,8 +321,6 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
           </button>
         </div>
         <p className="hidden px-4 pb-1 text-[11px] text-[var(--dim)] lg:block">拖拽群卡片排序 · 图钉置顶 · 菜单可上移/下移</p>
-        {notice && <p role="status" className="px-3 pb-1.5 text-xs text-[var(--ok)] lg:px-4 lg:pb-2 lg:text-sm">{notice}</p>}
-        {orderError && <p role="alert" className="px-3 pb-1.5 text-xs text-[var(--bad)] lg:px-4 lg:pb-2 lg:text-sm">{orderError}</p>}
         <div className="flex items-stretch gap-1.5 overflow-x-auto px-3 pb-2 lg:flex-col lg:gap-2 lg:px-4 lg:pb-3">
           {groupList.map((g, i) => (
             <div key={g.id} className="contents">
@@ -479,10 +475,18 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
           onClose={() => setEditing(null)}
           onSaved={(id, name, directoryMessage) => {
             setEditing(null); setGroupId(id);
-            setNotice(directoryMessage ? `群已保存：${name}。${directoryMessage}` : `群已保存：${name}`);
+            if (directoryMessage && /未能|还没有绑定/.test(directoryMessage)) {
+              toast.info(`群已保存：${name}。${directoryMessage}`);
+            } else {
+              toast.success(directoryMessage ? `群已保存：${name}。${directoryMessage}` : `群已保存：${name}`);
+            }
             invalidate();
           }}
-          onDeleted={() => { setEditing(null); setGroupId(null); setNotice("群已删除。"); invalidate(); }}
+          onDeleted={(message) => {
+            setEditing(null); setGroupId(null);
+            toast.success(message);
+            invalidate();
+          }}
         />
       )}
     </div>
@@ -493,8 +497,13 @@ function GroupEditor({
   groupId, roles, initial, onClose, onSaved, onDeleted,
 }: {
   groupId: number | null; roles: Role[];
-  initial?: { name: string; goal: string; workDirectory: string; autoAccept?: boolean; memberIds: number[] };
-  onClose: () => void; onSaved: (id: number, name: string, directoryMessage?: string) => void; onDeleted: () => void;
+  initial?: {
+    name: string; goal: string; workDirectory: string; autoAccept?: boolean; memberIds: number[];
+    directoryServers?: { id: number; name: string }[];
+    directoryDeleteBlockReason?: string;
+  };
+  onClose: () => void; onSaved: (id: number, name: string, directoryMessage?: string) => void;
+  onDeleted: (message: string) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [goal, setGoal] = useState(initial?.goal ?? "");
@@ -502,15 +511,59 @@ function GroupEditor({
   const [autoAccept, setAutoAccept] = useState(initial?.autoAccept ?? false);
   const [members, setMembers] = useState<number[]>(initial?.memberIds ?? []);
   const [error, setError] = useState("");
+  // 新建群工作目录两种模式：新建空目录（mkdir）/ 克隆 Git 仓库（编辑群不提供克隆）
+  const [dirMode, setDirMode] = useState<"empty" | "clone">("empty");
+  const [cloneRepoUrl, setCloneRepoUrl] = useState("");
+  const [cloneBranch, setCloneBranch] = useState("");
+  const [cloneDirectory, setCloneDirectory] = useState("");
+  const [cloneDirTouched, setCloneDirTouched] = useState(false);
+  const cloning = !groupId && dirMode === "clone";
+  const effectiveWorkDirectory = cloning ? cloneDirectory.trim() : workDirectory.trim();
+  // 克隆默认目录 = 绑定服务器进程用户的家目录 + /workspace/<仓库名>，
+  // 不写死 /root：先预览 ~/workspace/<仓库名>，查到家目录后展开成绝对路径。
+  const cloneRepoName = (() => {
+    const cleaned = cloneRepoUrl.trim().replace(/\/+$/, "").replace(/\.git$/i, "");
+    const last = cleaned.split(/[/:]/).filter(Boolean).pop() ?? "";
+    return /^[A-Za-z0-9._-]+$/.test(last) ? last : "";
+  })();
+  const boundMember = roles.find(
+    (r) => !r.isManager && r.serverId && members.includes(r.id));
+  const homeQuery = useQuery({
+    queryKey: ["server-home", boundMember?.serverId],
+    queryFn: () => api.serverHomeDirectory({ id: boundMember!.serverId! }),
+    enabled: cloning && boundMember?.serverId != null,
+    retry: false, staleTime: 60_000,
+  });
+  const serverHome = homeQuery.data?.home ?? "";
+  const defaultCloneDirectory = cloneRepoName
+    ? (serverHome ? `${serverHome}/workspace/${cloneRepoName}` : `~/workspace/${cloneRepoName}`)
+    : "";
+  // 家目录查到/仓库名变化时实时更新默认路径预览；用户手动改过就不再自动覆盖
+  useEffect(() => {
+    if (!cloneDirTouched) setCloneDirectory(defaultCloneDirectory);
+  }, [defaultCloneDirectory, cloneDirTouched]);
+  const onCloneRepoChange = (value: string) => setCloneRepoUrl(value);
+  // 删除确认：默认只删群；勾选才连服务器上的项目目录一起删（rm -rf，不可恢复）
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteDirectory, setDeleteDirectory] = useState(false);
+  const savedDirectory = initial?.workDirectory ?? "";
+  const directoryServers = initial?.directoryServers ?? [];
+  const directoryBlockReason = initial?.directoryDeleteBlockReason
+    ?? "未能确认这个群的工作目录与绑定服务器，请刷新后重试。";
   const save = useMutation({
     networkMode: "always", retry: 0,
-    mutationFn: () => api.saveGroup({ id: groupId, name: name.trim(), goal, workDirectory: workDirectory.trim(), autoAccept, memberIds: members }),
+    mutationFn: () => api.saveGroup({
+      id: groupId, name: name.trim(), goal,
+      workDirectory: effectiveWorkDirectory, autoAccept, memberIds: members,
+      cloneRepoUrl: cloning ? cloneRepoUrl.trim() : "",
+      cloneBranch: cloning ? cloneBranch.trim() : "",
+    }),
     onSuccess: (r) => onSaved(r.id, name.trim(), r.directoryMessage),
     onError: async (e) => {
-      if (!isOutcomeUnknown(e)) { setError(friendlyError(e)); return; }
+      if (!isOutcomeUnknown(e)) { toast.error(friendlyError(e)); return; }
       // 超时/断连：服务端可能已落库（响应没回来）。核对一遍，
       // 已落库就按成功处理，避免重复建群；没落库就留在弹窗里可重试。
-      setError("保存请求超时，正在核对是否已保存…");
+      toast.info("保存请求超时，正在核对是否已保存…");
       try {
         const { groups } = await api.listGroups({});
         // 成员集合必须完全相等（含经理默认在群）：只查子集的话，
@@ -528,23 +581,113 @@ function GroupEditor({
         };
         const landed = groups.find((g) =>
           (groupId ? g.id === groupId : g.name === name.trim()) &&
-          g.name === name.trim() && g.goal === goal && g.workDirectory === normDir(workDirectory) &&
+          g.name === name.trim() && g.goal === goal && g.workDirectory === normDir(effectiveWorkDirectory) &&
           g.autoAccept === autoAccept &&
           g.memberIds.length === want.size &&
           g.memberIds.every((id) => want.has(id)));
         if (landed) { onSaved(landed.id, landed.name); return; }
       } catch { /* 核对也失败，按未确认处理 */ }
-      setError("保存超时，未确认落库。填写内容还在，点「保存」重试即可。");
+      toast.error(cloning
+        ? "克隆请求超时，未确认群是否已创建。填写内容还在；重试前先看群列表里有没有这个群，目标目录可能已克隆好，重试请换目标目录。"
+        : "保存超时，未确认落库。填写内容还在，点「保存」重试即可。");
     },
   });
   const del = useMutation({
     networkMode: "always", retry: 0,
-    mutationFn: () => api.deleteGroup({ id: groupId! }),
-    onSuccess: onDeleted,
-    onError: (e) => setError(friendlyError(e)),
+    mutationFn: () => api.deleteGroup({ id: groupId!, deleteDirectory }),
+    onSuccess: (r) => onDeleted(r.message),
+    onError: async (e) => {
+      if (!isOutcomeUnknown(e)) {
+        // 目录删除失败时服务端会中止删群，留在确认页可取消勾选后重试
+        toast.error(friendlyError(e));
+        return;
+      }
+      toast.info("删除请求超时，正在核对群是否已删除…");
+      try {
+        const { groups } = await api.listGroups({});
+        if (!groups.some((g) => g.id === groupId)) {
+          onDeleted(deleteDirectory
+            ? "群已删除（超时后已核对）。项目目录是否删净未能确认，请到服务器上看一眼。"
+            : "群已删除（超时后已核对）。");
+          return;
+        }
+      } catch { /* 核对也失败，按未确认处理 */ }
+      toast.error("删除请求超时，未确认结果，群还在。可以直接重试；勾选删目录时目录可能已删，重试会再次确认。");
+    },
   });
   const toggle = (id: number) =>
     setMembers((m) => (m.includes(id) ? m.filter((x) => x !== id) : [...m, id]));
+
+  if (confirmingDelete && groupId) {
+    return (
+      <Modal title="删除项目群" onClose={() => { if (!del.isPending) onClose(); }}>
+        <div className="space-y-4">
+          <p className="text-sm leading-relaxed">
+            确定删除群「{initial?.name ?? name}」吗？群里的消息、任务记录会一起删除，
+            <span className="font-medium text-[var(--bad)]">不可恢复</span>。
+          </p>
+          <div className={`rounded-xl border p-3.5 ${
+            deleteDirectory ? "border-[var(--bad)]/60 bg-[var(--bad)]/10" : "border-[var(--border)]"
+          }`}>
+            <label className={`flex items-start gap-3 ${directoryBlockReason ? "cursor-not-allowed opacity-70" : "cursor-pointer"}`}>
+              <input
+                type="checkbox"
+                aria-label="同时删除服务器上的项目工作目录"
+                className="mt-0.5 h-5 w-5 shrink-0 accent-[var(--bad)]"
+                checked={deleteDirectory}
+                disabled={!!directoryBlockReason || del.isPending}
+                onChange={(e) => setDeleteDirectory(e.target.checked)}
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium">同时删除服务器上的项目工作目录</span>
+                {savedDirectory ? (
+                  <span className="mt-1 block text-xs leading-relaxed break-all text-[var(--dim)]">
+                    项目目录：<span className="font-mono text-[var(--text)]">{savedDirectory}</span>
+                    <br />
+                    所在服务器：{directoryServers.length
+                      ? directoryServers.map((srv) => srv.name).join("、")
+                      : "群内角色未绑定服务器"}
+                  </span>
+                ) : (
+                  <span className="mt-1 block text-xs text-[var(--dim)]">这个群没有设置工作目录。</span>
+                )}
+                {directoryBlockReason && (
+                  <span className="mt-1 block text-xs leading-relaxed text-[var(--warn)]">
+                    {directoryBlockReason}
+                  </span>
+                )}
+              </span>
+            </label>
+            {deleteDirectory && (
+              <p role="alert" className="mt-2.5 text-sm leading-relaxed font-medium text-[var(--bad)]">
+                警告：将到{directoryServers.map((srv) => `服务器「${srv.name}」`).join("、")}
+                上执行 rm -rf 删除 {savedDirectory} 及其全部文件，不可恢复。
+                目录删除失败时群不会删，可以取消勾选后重试只删群。
+              </p>
+            )}
+          </div>
+          {(workDirectory.trim() !== savedDirectory || members.length !== (initial?.memberIds.length ?? 0)) && (
+            <p className="text-xs text-[var(--dim)]">
+              删除按已保存的群配置执行，弹窗里未保存的修改不会生效。
+            </p>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <button type="button" className={btnGhost} disabled={del.isPending}
+              onClick={() => setConfirmingDelete(false)}>
+              返回
+            </button>
+            <button type="button" className={btnDanger} disabled={del.isPending}
+              onClick={() => del.mutate()}>
+              <Trash2 size={15} />
+              {del.isPending
+                ? (deleteDirectory ? "删除中（删目录 + 删群）…" : "删除中…")
+                : (deleteDirectory ? "删除群和项目目录" : "确认删除群")}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
 
   return (
     <Modal title={groupId ? "编辑项目群" : "新建项目群"} onClose={onClose}>
@@ -557,11 +700,62 @@ function GroupEditor({
           <textarea aria-label="群目标" className={inputCls} rows={3} value={goal}
             onChange={(e) => setGoal(e.target.value)} placeholder="这个群要完成什么项目？" {...FIELDS.saveGroup.goal} />
         </Field>
-        <Field label="工作目录（OpenCode 服务器上）"
-          hint="这个群的角色在服务器的这个目录里改代码、跑命令。填绝对路径；保存时会自动到群内角色绑定的服务器上检查，没有这个目录会自动创建（mkdir -p）。留空用服务器的默认工作目录。">
-          <input aria-label="工作目录" className={inputCls} value={workDirectory}
-            onChange={(e) => setWorkDirectory(e.target.value)} placeholder="/root/projects/my-app" {...FIELDS.saveGroup.workDirectory} />
-        </Field>
+        {!groupId && (
+          <div>
+            <span className="mb-1.5 block text-sm font-medium">工作目录（OpenCode 服务器上）</span>
+            <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border)] p-1" role="group" aria-label="工作目录模式">
+              {([
+                { v: "empty", t: "新建空目录" },
+                { v: "clone", t: "克隆 Git 仓库" },
+              ] as const).map((opt) => (
+                <button key={opt.v} type="button" aria-pressed={dirMode === opt.v}
+                  disabled={save.isPending}
+                  onClick={() => setDirMode(opt.v)}
+                  className={`min-h-9 rounded-lg px-3 py-1.5 text-sm ${
+                    dirMode === opt.v
+                      ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                      : "text-[var(--dim)] hover:bg-[var(--surface-2)]"
+                  }`}>
+                  {opt.t}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {cloning ? (
+          <div className="space-y-4">
+            <Field label="Git 仓库地址"
+              hint="支持 https:// 与 git@（SSH）两种。公开仓库直接克隆；私有仓库需服务器已配置 SSH 密钥（用 git@ 地址），或在 https 地址中自带访问令牌——令牌不保存、不进日志。">
+              <input aria-label="Git 仓库地址" className={inputCls} value={cloneRepoUrl}
+                onChange={(e) => onCloneRepoChange(e.target.value)}
+                placeholder="https://github.com/owner/repo.git" inputMode="url"
+                autoComplete="off" {...FIELDS.saveGroup.cloneRepoUrl} />
+            </Field>
+            <Field label="分支（可选）" hint="留空克隆仓库默认分支。">
+              <input aria-label="克隆分支" className={inputCls} value={cloneBranch}
+                onChange={(e) => setCloneBranch(e.target.value)}
+                placeholder="比如：main" autoComplete="off" {...FIELDS.saveGroup.cloneBranch} />
+            </Field>
+            <Field label="目标工作目录"
+              hint={
+                serverHome
+                  ? `已按服务器「${homeQuery.data?.serverName ?? ""}」的用户家目录展开，可改。保存建群时克隆到群内角色绑定的每台服务器（各按自己用户家目录）；目录已存在且非空会报错中止，不覆盖已有代码。大仓库克隆可能要几分钟。`
+                  : boundMember
+                    ? "默认放在绑定服务器用户家目录的 workspace 下（~ 保存时展开，查不到家目录会报错中止，不猜路径），可改成绝对路径。目录已存在且非空会报错中止，不覆盖已有代码。"
+                    : "默认放在服务器用户家目录的 workspace 下（~ 保存时展开），可改。先拉一个已绑定服务器的角色进群才能克隆。"
+              }>
+              <input aria-label="克隆目标工作目录" className={inputCls} value={cloneDirectory}
+                onChange={(e) => { setCloneDirectory(e.target.value); setCloneDirTouched(true); }}
+                placeholder="~/workspace/repo" {...FIELDS.saveGroup.workDirectory} />
+            </Field>
+          </div>
+        ) : (
+          <Field label={groupId ? "工作目录（OpenCode 服务器上）" : "工作目录路径"}
+            hint="这个群的角色在服务器的这个目录里改代码、跑命令。可填 ~/workspace/my-app（保存时按绑定服务器的用户家目录展开）或绝对路径；保存时会自动到群内角色绑定的服务器上检查，没有这个目录会自动创建（mkdir -p）。留空用服务器的默认工作目录。">
+            <input aria-label="工作目录" className={inputCls} value={workDirectory}
+              onChange={(e) => setWorkDirectory(e.target.value)} placeholder="~/workspace/my-app" {...FIELDS.saveGroup.workDirectory} />
+          </Field>
+        )}
         <div className="rounded-xl border border-[var(--border)] p-3">
           <div className="flex items-center gap-3">
             <div className="min-w-0 flex-1">
@@ -621,21 +815,24 @@ function GroupEditor({
         {error && <p role="alert" className="text-sm text-[var(--bad)]">{error}</p>}
         <div className="flex items-center justify-between gap-2">
           {groupId ? (
-            <button type="button" className={btnDanger} disabled={del.isPending}
-              onClick={() => del.mutate()}>
+            <button type="button" className={btnDanger}
+              onClick={() => { setDeleteDirectory(false); setConfirmingDelete(true); }}>
               <Trash2 size={15} /> 删除群
             </button>
           ) : <span />}
           <div className="flex gap-2">
-            <button type="button" className={btnGhost} onClick={onClose}>取消</button>
+            <button type="button" className={btnGhost} disabled={save.isPending} onClick={onClose}>取消</button>
             <button type="button" className={btnPrimary} disabled={save.isPending}
               onClick={() => {
                 if (!name.trim()) { setError("请先填群名称。"); return; }
+                if (cloning && !cloneRepoUrl.trim()) { setError("请先填 Git 仓库地址。"); return; }
+                if (cloning && !cloneDirectory.trim()) { setError("请填克隆目标工作目录。"); return; }
+                setError("");
                 save.mutate();
               }}>
               {save.isPending
-                ? (workDirectory.trim() ? "保存中（检查工作目录）…" : "保存中…")
-                : groupId ? "保存" : "建群"}
+                ? (cloning ? "克隆中（大仓库可能要几分钟）…" : effectiveWorkDirectory ? "保存中（检查工作目录）…" : "保存中…")
+                : cloning ? "克隆并建群" : groupId ? "保存" : "建群"}
             </button>
           </div>
         </div>
@@ -658,7 +855,6 @@ function GroupChat({
   const [text, setText] = useState(initialDraft?.text ?? "");
   const [pending, setPending] = useState<PendingAtt[]>(initialDraft?.pending ?? []);
   const [uploading, setUploading] = useState("");
-  const [notice, setNotice] = useState("");
   const [trigger, setTrigger] = useState(initialDraft?.trigger ?? true);
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -749,28 +945,26 @@ function GroupChat({
     onSuccess: (r) => {
       stickToBottom.current = true;
       setText(""); setPending([]); setMention(null);
-      setNotice(r.managerSpawned
-        ? "已发送，研发经理已接单，正在分析拆解。"
-        : r.spawnError
-          ? `已发送，但唤醒经理失败：${r.spawnError}`
-          : "已发送（未通知经理）。");
+      if (r.managerSpawned) toast.success("已发送，研发经理已接单，正在分析拆解。");
+      else if (r.spawnError) toast.error(`已发送，但唤醒经理失败：${r.spawnError}`);
+      else toast.info("已发送（未通知经理）。");
       invalidate();
     },
-    onError: (e) => setNotice(`发送失败：${friendlyError(e)}`),
+    onError: (e) => toast.error(`发送失败：${friendlyError(e)}`),
   });
 
   const stop = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: () => api.stopGroupWork({ groupId: data.group.id }),
-    onSuccess: (r) => { setNotice(`已停止 ${r.stopped} 个进行中的任务。`); invalidate(); },
-    onError: (e) => setNotice(`停止失败：${friendlyError(e)}`),
+    onSuccess: (r) => { toast.success(`已停止 ${r.stopped} 个进行中的任务。`); invalidate(); },
+    onError: (e) => toast.error(`停止失败：${friendlyError(e)}`),
   });
 
   const onFiles = async (files: FileList | null) => {
     if (!files?.length) return;
     for (const file of Array.from(files).slice(0, 5)) {
       if (file.size > 25 * 1024 * 1024) {
-        setNotice(`《${file.name}》超过 25MB，传不了，压缩后再试。`);
+        toast.error(`《${file.name}》超过 25MB，传不了，压缩后再试。`);
         continue;
       }
       setUploading(`正在上传并解析《${file.name}》…`);
@@ -789,10 +983,10 @@ function GroupChat({
           audioPeaks: prepared.audioPeaks,
         });
         setPending((p) => [...p, { attachment, previewUrl: URL.createObjectURL(file) }]);
-        setNotice(`《${file.name}》已解析（${FEATURE_LABEL[attachment.featureStatus] ?? attachment.featureStatus}），特征卡已发到群里。写上需求一起发送。`);
+        toast.success(`《${file.name}》已解析（${FEATURE_LABEL[attachment.featureStatus] ?? attachment.featureStatus}），特征卡已发到群里。写上需求一起发送。`);
         invalidate();
       } catch (e) {
-        setNotice(`《${file.name}》上传失败：${friendlyError(e)}`);
+        toast.error(`《${file.name}》上传失败：${friendlyError(e)}`);
       } finally {
         setUploading("");
       }
@@ -915,7 +1109,6 @@ function GroupChat({
       {/* 输入区固定在消息区下方（不随滚动），高度由内部一排控件决定 */}
       <div className="z-30 shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-3 py-2 lg:px-4 lg:py-3">
         <div className="mx-auto max-w-3xl">
-          {notice && <p role="status" className="mb-2 text-sm text-[var(--dim)]">{notice}</p>}
           {uploading && (
             <p className="mb-2 flex items-center gap-2 text-sm text-[var(--accent)]">
               <Loader2 size={15} className="animate-spin" aria-hidden /> {uploading}
@@ -1133,18 +1326,17 @@ function FeatureCard({ m, invalidate }: { m: Message; invalidate: () => void }) 
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(m.content);
-  const [error, setError] = useState("");
   const confirm = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: () => api.confirmFeature({ attachmentId: att.id, summary: draft }),
-    onSuccess: () => { setEditing(false); invalidate(); },
-    onError: (e) => setError(friendlyError(e)),
+    onSuccess: () => { setEditing(false); toast.success("特征卡已确认。"); invalidate(); },
+    onError: (e) => toast.error(friendlyError(e)),
   });
   const reanalyze = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: () => api.analyzeAttachment({ attachmentId: att.id, analysisImages: [] }),
-    onSuccess: () => invalidate(),
-    onError: (e) => setError(friendlyError(e)),
+    onSuccess: () => { toast.success("已重新解析，特征卡已更新。"); invalidate(); },
+    onError: (e) => toast.error(friendlyError(e)),
   });
   return (
     <div className="rounded-2xl rounded-tl-md border border-[var(--accent)]/40 bg-[var(--surface)] p-3.5 text-left">
@@ -1169,7 +1361,6 @@ function FeatureCard({ m, invalidate }: { m: Message; invalidate: () => void }) 
       ) : (
         <p className="text-sm whitespace-pre-wrap">{m.content}</p>
       )}
-      {error && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">{error}</p>}
       <div className="mt-2.5 flex flex-wrap gap-2">
         {att.featureStatus !== "confirmed" && !editing && (
           <button type="button" className={btnGhost} disabled={confirm.isPending}
@@ -1206,14 +1397,12 @@ function FeatureCard({ m, invalidate }: { m: Message; invalidate: () => void }) 
 
 function PermissionCard({ m, invalidate, autoAccept }: { m: Message; invalidate: () => void; autoAccept: boolean }) {
   const perm = m.permission;
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const reply = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: (decision: "once" | "always" | "reject") =>
       api.replyPermission({ messageId: m.id, decision }),
-    onSuccess: (r) => { setNotice(r.message); invalidate(); },
-    onError: (e) => setError(friendlyError(e)),
+    onSuccess: (r) => { toast.success(r.message); invalidate(); },
+    onError: (e) => toast.error(friendlyError(e)),
   });
   const decidedByLabel = perm?.decidedBy === "manager" ? "经理决策"
     : perm?.decidedBy === "policy" ? "经理策略自动决策"
@@ -1241,8 +1430,6 @@ function PermissionCard({ m, invalidate, autoAccept }: { m: Message; invalidate:
       {!perm?.decision && autoAccept && (
         <p className="mt-2 text-sm text-[var(--dim)]">本群全自动，经理会决策这次权限并在卡上留记录，不用你点。</p>
       )}
-      {notice && <p role="status" className="mt-2 text-sm text-[var(--ok)]">{notice}</p>}
-      {error && <p role="alert" className="mt-2 text-sm text-[var(--bad)]">{error}</p>}
       {!perm?.decision && !autoAccept && (
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className={btnPrimary} disabled={reply.isPending}

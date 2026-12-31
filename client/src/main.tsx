@@ -1,9 +1,13 @@
-import { spaceQueryClient } from "@hatch/space-sdk/client";
+import { setFailureNoticeText, spaceQueryClient } from "@hatch/space-sdk/client";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import "./theme.css";
+
+// 兜底失败提示也说中文（正常路径的反馈都走顶部吐司，见 toast.tsx）
+setFailureNoticeText((_error, message) =>
+  message && /[\u4e00-\u9fff]/.test(message) ? message : "操作失败，请重试。");
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {

@@ -42,6 +42,9 @@ AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（
 - 发布需求可带图片/视频/音频附件：附件先被解析成结构化**特征卡**（同指纹只解析一次），你确认或纠正后经理再分派，不确定项不会被当事实。
 - 输入 `@` 提及群员；任务卡、权限审批卡、经理汇总都在群里，手机端消息区独立滚动、输入框停在底部导航上方。
 - 显眼的「停止工作」按钮：一键停止全群进行中任务并中断对应 OpenCode 会话。
+- **新建群可克隆 Git 仓库**：填仓库地址（https 或 `git@` SSH）与可选分支，默认克隆到 OpenCode 服务器进程用户家目录下的 `~/workspace/<仓库名>`（家目录不存在的 `workspace` 自动创建，查不到家目录明确报错不猜 `/root`）；目标目录已存在且非空时报错中止、不覆盖。私有仓库需服务器已配 SSH 密钥，或在地址中自带访问令牌（令牌不保存、不进日志）。编辑已有群不提供重新克隆。
+- **删群可选删项目目录**：删除确认里可勾选「同时删除服务器上的项目工作目录」（默认不勾），显示完整路径与所在服务器；勾选后先经 OpenCode shell 接口 `rm -rf` 删除并复查，全部成功才删群，任一台失败中止删群可取消勾选重试。过浅/系统/共用/服务器默认目录与有进行中任务的群会被拦截并说明原因。
+- **全空间顶部吐司**：保存、删除、排序、复制、连接测试、任务操作等所有操作反馈统一为顶部居中吐司（成功/错误/信息三色带图标、滑入动画、自动消失、可手动关闭、多条堆叠），不再在页面里嵌提示行，不引起布局抖动。
 
 #### 📋 任务看板
 
@@ -68,7 +71,7 @@ AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（
 
 - 添加服务器地址与密码（Basic Auth，用户名固定 `opencode`），点「测试连接」同步版本与可用模型列表。
 - 密码**服务端存储、界面只回掩码**；复制按钮仅所有者可用、取原文直写剪贴板不展开显示，每次复制写审计日志。
-- 默认工作目录与群工作目录保存时到服务器上检查、不存在自动 `mkdir -p` 创建；系统目录会被拒绝，`http://` 非本地地址会给出安全提示。
+- 默认工作目录与群工作目录保存时到服务器上检查、不存在自动 `mkdir -p` 创建；群工作目录可写 `~/workspace/...`，按绑定服务器进程用户的家目录展开后保存绝对路径；系统目录会被拒绝，`http://` 非本地地址会给出安全提示。
 - 并发数与超时可配；删除服务器后绑定它的角色自动变为待绑定。
 
 #### ⚙️ 自动化与可靠性
@@ -166,7 +169,8 @@ aegisforge/
 │       ├── hall-state.ts      # 大厅状态持久化（位置/姿势/视角/选中）
 │       ├── character-draw.ts  # 四种动物形象 Canvas 绘制
 │       ├── tea.ts             # 久待命茶水角轮换
-│       ├── chat.tsx           # 项目群聊（拖拽排序/置顶/附件/审批卡）
+│       ├── chat.tsx           # 项目群聊（排序/置顶/附件/审批卡/克隆仓库/删群删目录）
+│       ├── toast.tsx          # 全空间顶部吐司（操作反馈统一入口）
 │       ├── admin.tsx          # 任务看板 / 角色 / 服务器 / 日志 / 设置
 │       ├── ui.tsx             # 共享 UI（头像/徽章/状态文案）
 │       ├── api.ts             # typed RPC 客户端
@@ -191,7 +195,8 @@ aegisforge/
 | 服务器 | `testServer` | 测试连接并同步版本与模型列表 |
 | 服务器 | `revealServerPassword` | 仅所有者取密码原文供复制（写审计日志） |
 | 角色 | `listRoles` / `saveRole` / `deleteRole` | 角色管理与服务器+模型绑定（经理不可删） |
-| 群聊 | `listGroups` / `saveGroup` / `deleteGroup` | 项目群增删改（含自动验收开关） |
+| 服务器 | `serverHomeDirectory` | 仅所有者查询服务器进程用户家目录（克隆/建目录路径预览） |
+| 群聊 | `listGroups` / `saveGroup` / `deleteGroup` | 项目群增删改（含自动验收开关；新建可克隆 Git 仓库，删除可选同时删服务器项目目录） |
 | 群聊 | `reorderGroups` | 置顶与拖拽排序落库 |
 | 群聊 | `getGroup` / `postMessage` | 读群消息与任务 / 发布需求并唤醒经理 |
 | 附件 | `uploadAttachment` / `analyzeAttachment` / `confirmFeature` | 上传、特征解析、用户确认特征卡 |
@@ -270,6 +275,7 @@ bun run build      # 构建服务端 actions 与客户端 bundle
 - **公网暴露面在你的服务器**：空间通过公网地址连你的 OpenCode 服务器，等于把「改代码、跑命令」的能力挂在公网上——务必给 OpenCode 设强密码、走 HTTPS、不要裸奔端口，不要把地址与密码发给别人。
 - **自动验收是放权开关**：开启的群里，经理评审通过即完成、权限由经理决策。服务端红线策略兜底（破坏性命令、密钥读取、提权、目录外删除、数据外传一律拒绝，经理拟批准也会被改判），但策略是规则匹配不是万能的；只对你信任的项目与工作目录开启，并定期翻群里的决策记录与运行日志。
 - **工作目录隔离**：给每个群填具体的项目目录；系统目录会被拒绝，角色的常规文件操作被限制在工作目录与任务明确授权的路径内（全自动群的权限策略据此判断）。
+- **删目录与克隆的命令安全**：删群删目录与新建群克隆都经 OpenCode shell 接口直连执行单条命令，参数全部单引号转义、仓库地址与分支做格式校验防注入；`rm -rf` 只删群配置的工作目录本身，过浅/系统/共用/默认目录一律拒绝，删除后复查确认；克隆不覆盖已有非空目录，地址中的令牌在日志与报错中脱敏、不保存。
 
 ### 给 AI 协作者
 
@@ -302,7 +308,7 @@ It is not a chatbot wrapper. Tasks run on a full state machine; dispatch is idem
 ### Features
 
 - **2.5D R&D hall** — pure Canvas isometric rendering, four hand-drawn animal avatars (calf, frog, kangaroo, hippo), status-driven movement between desks / meeting table / review area / tea corner, walk cycles, sitting transitions, zero overlap (one seat slot per role, path avoidance, nameplate de-confliction), and state restore across page switches and refreshes.
-- **Project group chat** — per-group members, OpenCode working directory and auto-accept switch; drag-to-reorder + pinning persisted server-side; image/video/audio attachments parsed into structured feature cards you confirm before dispatch; @mentions; task and permission cards in-chat; one-click stop for the whole group.
+- **Project group chat** — per-group members, OpenCode working directory and auto-accept switch; drag-to-reorder + pinning persisted server-side; image/video/audio attachments parsed into structured feature cards you confirm before dispatch; @mentions; task and permission cards in-chat; one-click stop for the whole group. Creating a group can clone a Git repo (https or `git@` SSH, optional branch) into `~/workspace/<repo>` under the OpenCode server user's home directory (auto-created; a non-empty target aborts instead of overwriting; tokens in the URL are never stored or logged). Deleting a group optionally deletes its project directory on the server via `rm -rf` (unchecked by default, path + server shown, shallow/system/shared/default directories refused, failure aborts the group deletion). All operation feedback across the Space is a top-center toast (success/error/info, auto-dismiss, stacking) instead of inline notice rows.
 - **Task board** — paginated table with group/status/keyword filters, task detail dialog (description, delivery, OpenCode session, diff summary), approve / stop / retry / delete.
 - **Role management** — bind each role to an OpenCode server + model (dispatch always uses OpenCode's default `build` agent), custom system prompt, skills, animal avatar; unbound roles fail loudly instead of pretending to work.
 - **OpenCode servers** — add address + password (Basic Auth, user `opencode`), test connection and sync models; passwords stored server-side and only ever returned masked, owner-only copy with audit logging; working directories auto-created via `mkdir -p` on save.
@@ -337,6 +343,7 @@ bun run build      # build server actions and the client bundle
 ### Security
 
 - Server passwords live only in the Space database; APIs return masks, manager context and logs never contain passwords or API keys.
+- Directory deletion and Git cloning run as single shell commands with every argument single-quote-escaped and repo URL/branch format-validated; `rm -rf` only ever targets the group's configured working directory, is verified afterwards, and clone tokens are redacted from logs and errors.
 - Revealing a password and approving permissions are owner-only; every password copy is audit-logged.
 - Your OpenCode server is the exposed surface: strong password, HTTPS, no bare ports, never share the address + password.
 - Auto-accept is a delegation switch: the red-line policy always denies destructive/secret/escalation/exfiltration requests (even if the manager would approve), but it is rule-based — enable it only for projects and directories you trust, and review the decision log.

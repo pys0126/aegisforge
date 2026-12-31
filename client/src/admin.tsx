@@ -7,6 +7,7 @@ import {
 import { api } from "./api";
 import { ANIMAL_KINDS, animalKindOf, drawAnimalPreview } from "./character-draw";
 import { friendlyError, isOutcomeUnknown } from "./action-timeout";
+import { toast } from "./toast";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
@@ -69,7 +70,6 @@ export function TasksPage({ go }: { go: (page: string) => void }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [detailId, setDetailId] = useState<number | null>(null);
-  const [notice, setNotice] = useState("");
 
   // 关键词输入防抖后才查询，并回第一页
   useEffect(() => {
@@ -100,11 +100,11 @@ export function TasksPage({ go }: { go: (page: string) => void }) {
     networkMode: "always", retry: 0,
     mutationFn: (args: { taskId: number; action: TaskAction }) => api.updateTask(args),
     onSuccess: (r, args) => {
-      setNotice(r.message);
+      toast.success(r.message);
       if (args.action === "delete") setDetailId((cur) => (cur === args.taskId ? null : cur));
       invalidate();
     },
-    onError: (e) => setNotice(`操作失败：${friendlyError(e)}`),
+    onError: (e) => toast.error(`操作失败：${friendlyError(e)}`),
   });
   const mutateAct = act.mutate;
   const onAct = useCallback(
@@ -181,7 +181,6 @@ export function TasksPage({ go }: { go: (page: string) => void }) {
         ))}
       </div>
 
-      {notice && <p role="status" className="mb-3 text-sm text-[var(--dim)]">{notice}</p>}
       {tasks.isError && !data && (
         <p role="alert" className="mb-3 text-sm text-[var(--bad)]">任务加载失败，正在自动重试…</p>
       )}
@@ -470,12 +469,11 @@ export function RolesPage({ go }: { go: (page: string) => void }) {
   const roles = useQuery({ queryKey: ["roles"], queryFn: () => api.listRoles({}), refetchInterval: 6000, placeholderData: keepPreviousData });
   const servers = useQuery({ queryKey: ["servers"], queryFn: () => api.listServers({}), placeholderData: keepPreviousData });
   const [editing, setEditing] = useState<Role | "new" | null>(null);
-  const [notice, setNotice] = useState("");
   const del = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: (id: number) => api.deleteRole({ id }),
-    onSuccess: () => { setNotice("角色已删除。"); invalidate(); },
-    onError: (e) => setNotice(`删除失败：${friendlyError(e)}`),
+    onSuccess: () => { toast.success("角色已删除。"); invalidate(); },
+    onError: (e) => toast.error(`删除失败：${friendlyError(e)}`),
   });
   const list = roles.data?.roles ?? [];
   const unbound = list.filter((r) => !r.isManager && !r.bound);
@@ -489,7 +487,6 @@ export function RolesPage({ go }: { go: (page: string) => void }) {
           <Plus size={16} /> 新建角色
         </button>
       </div>
-      {notice && <p role="status" className="mb-3 text-sm text-[var(--dim)]">{notice}</p>}
       {unbound.length > 0 && (
         <div className="mb-4 rounded-xl border border-[var(--warn)]/50 bg-[var(--surface)] p-4 text-sm">
           <p className="font-medium text-[var(--warn)]">
@@ -558,7 +555,7 @@ export function RolesPage({ go }: { go: (page: string) => void }) {
           role={editing === "new" ? null : editing}
           servers={servers.data?.servers ?? []}
           onClose={() => setEditing(null)}
-          onSaved={() => { setEditing(null); setNotice("角色已保存。"); invalidate(); }}
+          onSaved={() => { setEditing(null); toast.success("角色已保存。"); invalidate(); }}
           goServers={() => { setEditing(null); go("servers"); }}
         />
       )}
@@ -611,8 +608,8 @@ function RoleEditor({
     }),
     onSuccess: onSaved,
     onError: async (e) => {
-      if (!isOutcomeUnknown(e)) { setError(friendlyError(e)); return; }
-      setError("保存请求超时，正在核对是否已保存…");
+      if (!isOutcomeUnknown(e)) { toast.error(friendlyError(e)); return; }
+      toast.info("保存请求超时，正在核对是否已保存…");
       try {
         const { roles } = await api.listRoles({});
         const m = splitModel();
@@ -624,7 +621,7 @@ function RoleEditor({
             r.modelId === m.modelId && r.modelVariant === modelVariant.trim() && r.enabled === enabled)));
         if (landed) { onSaved(); return; }
       } catch { /* 核对也失败，按未确认处理 */ }
-      setError("保存超时，未确认落库。填写内容还在，点「保存角色」重试即可。");
+      toast.error("保存超时，未确认落库。填写内容还在，点「保存角色」重试即可。");
     },
   });
   return (
@@ -776,6 +773,7 @@ function RoleEditor({
           <button type="button" className={btnPrimary} disabled={save.isPending}
             onClick={() => {
               if (!name.trim()) { setError("请先填角色名称。"); return; }
+              setError("");
               save.mutate();
             }}>
             {save.isPending ? "保存中…" : "保存角色"}
@@ -791,12 +789,11 @@ export function ServersPage() {
   const invalidate = useInvalidate(["servers", "roles", "bootstrap", "hall", "logs"]);
   const servers = useQuery({ queryKey: ["servers"], queryFn: () => api.listServers({}), placeholderData: keepPreviousData });
   const [editing, setEditing] = useState<OcServer | "new" | null>(null);
-  const [notice, setNotice] = useState("");
   const del = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: (id: number) => api.deleteServer({ id }),
-    onSuccess: () => { setNotice("服务器已删除，绑定它的角色变为待绑定 OpenCode。"); invalidate(); },
-    onError: (e) => setNotice(`删除失败：${friendlyError(e)}`),
+    onSuccess: () => { toast.success("服务器已删除，绑定它的角色变为待绑定 OpenCode。"); invalidate(); },
+    onError: (e) => toast.error(`删除失败：${friendlyError(e)}`),
   });
   const list = servers.data?.servers ?? [];
   const mutateDel = del.mutate;
@@ -814,7 +811,6 @@ export function ServersPage() {
           <Plus size={16} /> 添加服务器
         </button>
       </div>
-      {notice && <p role="status" className="mb-3 text-sm text-[var(--dim)]">{notice}</p>}
       {servers.isError && list.length === 0 && (
         <p role="alert" className="mb-3 text-sm text-[var(--bad)]">服务器列表加载失败，正在自动重试…</p>
       )}
@@ -837,7 +833,7 @@ export function ServersPage() {
           <ServerCard key={srv.id} srv={srv}
             onEdit={onEdit}
             onDelete={onDelete}
-            setNotice={setNotice} invalidate={invalidate} />
+            invalidate={invalidate} />
         ))}
       </div>
       {editing && (
@@ -846,7 +842,8 @@ export function ServersPage() {
           onClose={() => setEditing(null)}
           onSaved={(warning) => {
             setEditing(null);
-            setNotice(warning || "服务器已保存。建议点「测试连接」同步模型。");
+            if (warning) toast.info(warning);
+            else toast.success("服务器已保存。建议点「测试连接」同步模型。");
             invalidate();
           }}
         />
@@ -856,21 +853,21 @@ export function ServersPage() {
 }
 
 const ServerCard = memo(function ServerCard({
-  srv, onEdit, onDelete, setNotice, invalidate,
+  srv, onEdit, onDelete, invalidate,
 }: {
   srv: OcServer; onEdit: (srv: OcServer) => void; onDelete: (id: number) => void;
-  setNotice: (s: string) => void; invalidate: () => void;
+  invalidate: () => void;
 }) {
-  const [testResult, setTestResult] = useState("");
   const [showCatalog, setShowCatalog] = useState(false);
   const test = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: () => api.testServer({ id: srv.id }),
     onSuccess: (r) => {
-      setTestResult(`${r.ok ? "✓" : "✗"} ${r.message}（${r.latencyMs}ms）`);
+      if (r.ok) toast.success(`${r.message}（${r.latencyMs}ms）`);
+      else toast.error(`${r.message}（${r.latencyMs}ms）`);
       invalidate();
     },
-    onError: (e) => setTestResult(`测试失败：${friendlyError(e)}`),
+    onError: (e) => toast.error(`测试失败：${friendlyError(e)}`),
   });
   const copy = useMutation({
     networkMode: "always", retry: 0,
@@ -878,12 +875,12 @@ const ServerCard = memo(function ServerCard({
     onSuccess: async (r) => {
       try {
         await navigator.clipboard.writeText(r.password);
-        setNotice(`服务器「${srv.name}」的密码已复制到剪贴板。`);
+        toast.success(`服务器「${srv.name}」的密码已复制到剪贴板。`);
       } catch {
-        setNotice("剪贴板写入失败，浏览器可能拦截了，请重试。");
+        toast.error("剪贴板写入失败，浏览器可能拦截了，请重试。");
       }
     },
-    onError: (e) => setNotice(`复制失败：${friendlyError(e)}`),
+    onError: (e) => toast.error(`复制失败：${friendlyError(e)}`),
   });
   return (
     <article className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -942,7 +939,6 @@ const ServerCard = memo(function ServerCard({
           )}
         </>
       )}
-      {testResult && <p role="status" className="mt-2 text-sm">{testResult}</p>}
       <div className="mt-3 flex flex-wrap gap-1.5">
         <button type="button" className={btnGhost} disabled={test.isPending} onClick={() => test.mutate()}>
           {test.isPending ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />}
@@ -991,7 +987,7 @@ function ServerEditor({
     }),
     onSuccess: (r) => onSaved(r.warning),
     onError: async (e) => {
-      if (!isOutcomeUnknown(e)) { setError(friendlyError(e)); return; }
+      if (!isOutcomeUnknown(e)) { toast.error(friendlyError(e)); return; }
       const normDir = (d: string) => {
         const parts: string[] = [];
         for (const seg of d.trim().split("/")) {
@@ -1006,10 +1002,10 @@ function ServerEditor({
         server.concurrency !== concurrency || server.timeoutSecs !== timeoutSecs ||
         server.enabled !== enabled;
       if (password && !changedOther) {
-        setError("保存请求超时，无法确认新密码是否已更新。再点一次「保存服务器」即可，重复保存无副作用。");
+        toast.error("保存请求超时，无法确认新密码是否已更新。再点一次「保存服务器」即可，重复保存无副作用。");
         return;
       }
-      setError("保存请求超时，正在核对是否已保存…");
+      toast.info("保存请求超时，正在核对是否已保存…");
       try {
         const { servers } = await api.listServers({});
         const landed = servers.find((srv) =>
@@ -1021,7 +1017,7 @@ function ServerEditor({
           srv.enabled === enabled);
         if (landed) { onSaved(""); return; }
       } catch { /* 核对也失败，按未确认处理 */ }
-      setError("保存超时，未确认落库。填写内容还在，点「保存服务器」重试即可。");
+      toast.error("保存超时，未确认落库。填写内容还在，点「保存服务器」重试即可。");
     },
   });
   const num = (v: string, fallback: number) => {
@@ -1051,7 +1047,7 @@ function ServerEditor({
         <Field label="默认工作目录"
           hint="服务器上的绝对路径，角色干活的默认目录；保存时会自动检查，没有这个目录会自动创建（mkdir -p）。项目群里可以单独设自己的目录覆盖它。留空用 OpenCode 服务器的默认目录。">
           <input aria-label="默认工作目录" className={inputCls} value={defaultDirectory} {...FIELDS.saveServer.defaultDirectory}
-            onChange={(e) => setDefaultDirectory(e.target.value)} placeholder="/root/projects" />
+            onChange={(e) => setDefaultDirectory(e.target.value)} placeholder="服务器上的绝对路径，比如 /srv/projects" />
         </Field>
         <div className="grid grid-cols-2 gap-4">
           <Field label="并发任务数">
@@ -1075,6 +1071,7 @@ function ServerEditor({
             onClick={() => {
               if (!name.trim()) { setError("请填服务器名称。"); return; }
               if (!baseUrl.trim()) { setError("请填服务器地址。"); return; }
+              setError("");
               save.mutate();
             }}>
             {save.isPending ? "保存中…" : "保存服务器"}
@@ -1152,33 +1149,31 @@ export function LogsPage() {
 /* ---------------- 系统设置 ---------------- */
 export function SettingsPage({ autoDispatch }: { autoDispatch: boolean }) {
   const invalidate = useInvalidate(["bootstrap"]);
-  const [notice, setNotice] = useState("");
   const save = useMutation({
     networkMode: "always", retry: 0,
     mutationFn: (v: boolean) => api.saveSettings({ autoDispatch: v }),
-    onSuccess: () => { setNotice("设置已保存。"); invalidate(); },
+    onSuccess: () => { toast.success("设置已保存。"); invalidate(); },
     onError: async (e, v) => {
       if (isOutcomeUnknown(e)) {
-        setNotice("保存请求超时，正在核对是否已保存…");
+        toast.info("保存请求超时，正在核对是否已保存…");
         try {
           const boot = await api.getBootstrap({});
           if (boot.autoDispatch === v) {
-            setNotice("设置已保存（超时后已核对落库）。");
+            toast.success("设置已保存（超时后已核对落库）。");
             invalidate();
             return;
           }
         } catch { /* 核对也失败，按未确认处理 */ }
-        setNotice("保存超时，未确认落库。再点一次上面的选项重试。");
+        toast.error("保存超时，未确认落库。再点一次上面的选项重试。");
         invalidate();
         return;
       }
-      setNotice(`保存失败：${friendlyError(e)}`);
+      toast.error(`保存失败：${friendlyError(e)}`);
     },
   });
   return (
     <div className="mx-auto max-w-2xl p-4 sm:p-6">
       <h2 className="mb-4 text-lg font-semibold">系统设置</h2>
-      {notice && <p role="status" className="mb-3 text-sm text-[var(--dim)]">{notice}</p>}
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
         <h3 className="font-semibold">需求分派方式</h3>
         <p className="mt-1 text-sm text-[var(--dim)]">

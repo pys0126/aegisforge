@@ -11,6 +11,7 @@ import { loadHallSnapshot, saveHallSelected } from "./hall-state";
 import { ChatPage } from "./chat";
 import { LogsPage, RolesPage, ServersPage, SettingsPage, TasksPage } from "./admin";
 import { Avatar, Badge, PRESENCE_LABEL, fmtTime, type Role } from "./ui";
+import { Toasts } from "./toast";
 
 const NAV = [
   { id: "hall", label: "研发大厅", icon: Building2 },
@@ -39,6 +40,8 @@ export function App() {
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+      {/* 全空间统一的顶部吐司：所有操作反馈都走这里，不再嵌在页面里占行 */}
+      <Toasts />
       {/* 桌面侧栏 */}
       <aside className="hidden w-56 shrink-0 flex-col bg-[var(--sidebar)] text-[var(--sidebar-text)] md:flex">
         <div className="px-5 pt-safe">

@@ -209,7 +209,7 @@ async function ensureSeed(ctx: Ctx) {
     groupId: group.id, senderType: "manager", roleId: manager.id, senderName: "Aegis",
     kind: "text",
     content:
-      "你好，我是研发经理 Aegis，这个群是示例群。\n\n下一步：①「OpenCode 服务器」里添加你的 OpenCode 服务器地址与密码，点测试连接同步模型；②「角色管理」里创建角色（比如前端工程师），绑定服务器和模型；③把角色拉进项目群，并给群设置服务器上的工作目录；④在这里发布需求，可带图片、视频、音频，我会先解析附件特征，再拆任务安排角色在 OpenCode 里真正改代码、跑命令。\n\n也可以先直接在这里发一条需求，我会先接住并给出拆解方案。",
+      "用户，我是研发经理 Aegis，这个群是示例群。\n\n下一步：①「OpenCode 服务器」里添加你的 OpenCode 服务器地址与密码，点测试连接同步模型；②「角色管理」里创建角色（比如前端工程师），绑定服务器和模型；③把角色拉进项目群，并给群设置服务器上的工作目录；④在这里发布需求，可带图片、视频、音频，我会先解析附件特征，再拆任务安排角色在 OpenCode 里真正改代码、跑命令。\n\n也可以先直接在这里发一条需求，我会先接住并给出拆解方案。",
   });
   await db.insert(schema.settings).values({ key: "auto_dispatch", value: "1" });
 }
@@ -547,7 +547,7 @@ function normalizeWorkDirectory(raw: string): string {
   const dir = raw.trim();
   if (!dir) throw new Error("工作目录为空。");
   if (!dir.startsWith("/")) {
-    throw new Error(`工作目录要填服务器上的绝对路径（以 / 开头），比如 /root/projects/my-app；「${dir}」不是绝对路径。`);
+    throw new Error(`工作目录要填服务器上的绝对路径（以 / 开头），比如 /srv/projects/my-app；「${dir}」不是绝对路径。`);
   }
   if (/[\u0000-\u001f\u007f]/.test(dir)) {
     throw new Error("工作目录里不能有换行或控制字符，请检查后重新填写。");
@@ -561,7 +561,7 @@ function normalizeWorkDirectory(raw: string): string {
   const normalized = `/${parts.join("/")}`;
   if (normalized === "/" || ["/etc", "/usr", "/bin", "/sbin"].includes(normalized) ||
       /^\/(proc|sys|dev)(\/|$)/.test(normalized)) {
-    throw new Error(`工作目录「${normalized}」是系统目录，不能在这里干活。请填一个具体的项目目录，比如 /root/projects/my-app。`);
+    throw new Error(`工作目录「${normalized}」是系统目录，不能在这里干活。请填一个具体的项目目录，比如 /srv/projects/my-app。`);
   }
   return normalized;
 }
@@ -578,6 +578,415 @@ async function directoryExists(server: ServerRow, directory: string): Promise<bo
     if (e instanceof OcError && e.kind === "not_found") return false;
     throw e;
   }
+}
+
+// 在 OpenCode 服务器上直连执行一条 shell 命令（POST /api/shell，不经 Agent、
+// 不走权限审批卡），轮询 Shell.Info 到退出并回退出码与输出。
+// mkdir -p 建目录与删群时 rm -rf 删目录共用这一条通道。
+async function execOcShell(
+  server: ServerRow, command: string,
+  opts: { commandTimeoutMs?: number; pollDeadlineMs?: number; fetchOutput?: boolean } = {},
+): Promise<{ status: string; exit: number | null; output: string }> {
+  const commandTimeoutMs = opts.commandTimeoutMs ?? 30000;
+  const data = await ocFetch(server, "/api/shell", {
+    method: "POST", timeoutMs: 30000,
+    body: { command, cwd: "/", timeout: commandTimeoutMs },
+  });
+  const wrapped = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const loc = wrapped.location as Record<string, unknown> | undefined;
+  const shellLocation = loc && typeof loc.directory === "string" ? loc.directory : "";
+  let shellInfo = unwrapObject(data);
+  const shellId = typeof shellInfo.id === "string" ? shellInfo.id : "";
+  const deadline = Date.now() + (opts.pollDeadlineMs ?? 20000);
+  while (shellInfo.status === "running" && shellId && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      shellInfo = unwrapObject(await ocFetch(
+        server, `/api/shell/${encodeURIComponent(shellId)}${locationQuery(shellLocation)}`,
+        { timeoutMs: 15000 },
+      ));
+    } catch { break; }
+  }
+  let output = "";
+  if (shellId && (opts.fetchOutput || shellInfo.status !== "exited" || shellInfo.exit !== 0)) {
+    try {
+      const out = unwrapObject(await ocFetch(
+        server, `/api/shell/${encodeURIComponent(shellId)}/output${locationQuery(shellLocation)}`,
+        { timeoutMs: 15000 },
+      ));
+      if (typeof out.output === "string") output = out.output.trim().slice(0, 2000);
+    } catch { /* 取不到输出就只报退出码 */ }
+  }
+  return {
+    status: typeof shellInfo.status === "string" ? shellInfo.status : "未知",
+    exit: typeof shellInfo.exit === "number" ? shellInfo.exit : null,
+    output,
+  };
+}
+
+// 删目录前的硬性路径校验：只允许删群配置里那个具体的项目目录本身。
+// 拒绝根目录、系统目录、过浅路径（少于 3 级）和含 .. 的路径，
+// 规范化后与群配置不一致的也不删。校验不过直接抛错，绝不发命令。
+const SYSTEM_TOP_DIRS = new Set([
+  "etc", "usr", "bin", "sbin", "proc", "sys", "dev", "boot",
+  "lib", "lib64", "run", "snap", "lost+found",
+]);
+function validateDeletableWorkDirectory(raw: string, verb = "删除"): string {
+  const dir = raw.trim();
+  if (!dir) throw new Error("这个群没有设置工作目录，没有可删除的项目目录。");
+  if (!dir.startsWith("/")) {
+    throw new Error(`群工作目录「${dir}」不是绝对路径，为安全起见不执行${verb}。`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(dir)) {
+    throw new Error(`群工作目录里有换行或控制字符，为安全起见不执行${verb}。`);
+  }
+  const rawParts = dir.split("/");
+  if (rawParts.includes("..")) {
+    throw new Error(`群工作目录「${dir}」含有 ..，为安全起见不执行${verb}。请先把群工作目录改成规范的绝对路径。`);
+  }
+  const parts = rawParts.filter((seg) => seg && seg !== ".");
+  const normalized = `/${parts.join("/")}`;
+  if (parts.length < 3) {
+    throw new Error(
+      `群工作目录「${normalized}」太浅（少于 3 级），为安全起见不执行${verb}。` +
+      "项目目录请填到具体项目一层，比如 /srv/projects/my-app。",
+    );
+  }
+  if (SYSTEM_TOP_DIRS.has(parts[0]!)) {
+    throw new Error(`群工作目录「${normalized}」在系统目录下，为安全起见不执行${verb}。`);
+  }
+  return normalized;
+}
+
+// 在一台服务器上 rm -rf 删除群工作目录并复查确认不存在。
+// 命令只有这一条、路径单引号转义，不拼接到其他命令；
+// 目录本不存在时 rm -rf 退出码也是 0，按成功处理（可安全重试）。
+async function deleteWorkDirectoryOnServer(
+  ctx: Ctx, server: ServerRow, directory: string, groupId: number,
+): Promise<void> {
+  const fail = async (message: string): Promise<never> => {
+    await log(ctx, {
+      kind: "system", groupId, serverId: server.id, status: "error",
+      message: `删除群项目目录失败（服务器「${server.name}」，目录 ${directory}）：${message}`.slice(0, 500),
+    });
+    throw new Error(message);
+  };
+  let result: { status: string; exit: number | null; output: string };
+  try {
+    result = await execOcShell(server, `rm -rf -- ${shellQuote(directory)}`, {
+      commandTimeoutMs: 120000, pollDeadlineMs: 110000,
+    });
+  } catch (e) {
+    if (e instanceof OcError && e.kind === "not_found") {
+      return fail(
+        `服务器「${server.name}」的 shell 接口（/api/shell）返回 404，无法删除目录 ${directory}。` +
+        "请确认 OpenCode 版本支持 V2 shell 接口，或登录服务器手动删除后再删群。",
+      );
+    }
+    return fail(
+      `在服务器「${server.name}」上删除目录 ${directory} 失败：${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  if (result.status !== "exited" || result.exit !== 0) {
+    return fail(
+      `在服务器「${server.name}」上删除目录 ${directory} 失败` +
+      `（rm 状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+      `${result.output ? `：${result.output.slice(0, 300)}` : ""}。常见原因是权限不足或有文件被占用。`,
+    );
+  }
+  // 复查确认真的没了，不假报成功
+  let stillThere: boolean;
+  try {
+    stillThere = await directoryExists(server, directory);
+  } catch (e) {
+    return fail(
+      `已在服务器「${server.name}」上执行 rm -rf ${directory} 且命令成功，` +
+      `但复查时未能确认目录已删除：${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  if (stillThere) {
+    return fail(
+      `已在服务器「${server.name}」上执行 rm -rf ${directory}，但复查时目录仍存在，` +
+      "可能有进程在占用或权限不足，请登录服务器确认。",
+    );
+  }
+  await log(ctx, {
+    kind: "system", groupId, serverId: server.id, status: "ok",
+    message: `已删除群项目目录：${directory}（服务器「${server.name}」，rm -rf）`,
+  });
+}
+
+// 一个群「同时删除项目目录」的可行性：目标服务器（群成员绑定的启用服务器）
+// 与不能删的原因。群列表展示（选项禁用说明）与 deleteGroup 真正执行共用，
+// 服务端执行时重新算一遍，不信任前端传来的任何路径/服务器信息。
+async function groupDirectoryDeletion(
+  ctx: Ctx, group: typeof schema.groups.$inferSelect,
+): Promise<{ directory: string; servers: ServerRow[]; blockReason: string }> {
+  const db = dbOf(ctx);
+  const raw = group.workDirectory.trim();
+  if (!raw) {
+    return {
+      directory: "", servers: [],
+      blockReason: "这个群没有设置工作目录（用的是服务器默认目录），没有可单独删除的项目目录。",
+    };
+  }
+  let directory: string;
+  try {
+    directory = validateDeletableWorkDirectory(raw);
+  } catch (e) {
+    return { directory: raw, servers: [], blockReason: e instanceof Error ? e.message : String(e) };
+  }
+  const memberRows = await db.select().from(schema.groupMembers)
+    .where(eq(schema.groupMembers.groupId, group.id));
+  const memberIds = memberRows.map((m) => m.roleId);
+  const memberRoles = memberIds.length
+    ? await db.select().from(schema.roles).where(inArray(schema.roles.id, memberIds))
+    : [];
+  const serverIds = [...new Set(
+    memberRoles.filter((r) => !r.isManager && r.serverId).map((r) => r.serverId!),
+  )];
+  const boundServers = serverIds.length
+    ? await db.select().from(schema.opencodeServers)
+        .where(inArray(schema.opencodeServers.id, serverIds))
+    : [];
+  const servers = boundServers.filter((srv) => srv.enabled);
+  if (!boundServers.length) {
+    return {
+      directory, servers,
+      blockReason: "群内角色还没有绑定 OpenCode 服务器，无法到服务器上删除目录。",
+    };
+  }
+  if (!servers.length) {
+    return {
+      directory, servers,
+      blockReason: `群内角色绑定的服务器（${boundServers.map((srv) => srv.name).join("、")}）已停用，先启用再删目录。`,
+    };
+  }
+  // 同一目录被别的群共用时不删，免得把别的项目一起删掉
+  const otherGroups = await db.select().from(schema.groups)
+    .where(ne(schema.groups.id, group.id));
+  const shared = otherGroups.find((g) => {
+    if (!g.workDirectory.trim()) return false;
+    try { return normalizeWorkDirectory(g.workDirectory) === directory; }
+    catch { return false; }
+  });
+  if (shared) {
+    return {
+      directory, servers,
+      blockReason: `目录 ${directory} 还被群「${shared.name}」共用，为安全起见不删除。先改掉那个群的工作目录，或取消勾选只删本群。`,
+    };
+  }
+  const defaultShared = servers.find((srv) => {
+    if (!srv.defaultDirectory.trim()) return false;
+    try { return normalizeWorkDirectory(srv.defaultDirectory) === directory; }
+    catch { return false; }
+  });
+  if (defaultShared) {
+    return {
+      directory, servers,
+      blockReason: `目录 ${directory} 是服务器「${defaultShared.name}」的默认工作目录，删掉会影响其他项目，为安全起见不删除。`,
+    };
+  }
+  const activeTasks = await db.select().from(schema.tasks).where(and(
+    eq(schema.tasks.groupId, group.id),
+    inArray(schema.tasks.status, ["pending_analysis", "queued", "parsing", "running", "rework"]),
+  ));
+  if (activeTasks.length) {
+    return {
+      directory, servers,
+      blockReason: `群里还有 ${activeTasks.length} 个进行中的任务，先点「停止工作」停掉，再删目录。`,
+    };
+  }
+  return { directory, servers, blockReason: "" };
+}
+
+// ---------- 新建群克隆 Git 仓库 ----------
+// 与 mkdir/rm 相同机制：POST /api/shell 直连执行 git clone，不经 Agent、无审批卡。
+// 仓库地址只接受 https:// 与 git@（SSH）两种，分支按 git check-ref-format 规则校验，
+// 所有参数单引号转义；含空格/分号/反引号/$() 等注入字符的输入直接拒绝。
+// 地址里自带的访问令牌不保存、不进日志：日志与报错一律用脱敏形式。
+function redactRepoUrl(url: string): string {
+  return url.replace(/^(https?:\/\/)[^/@\s]+@/i, "$1***@");
+}
+function redactSecrets(text: string, repoUrl: string): string {
+  let out = text;
+  if (repoUrl) out = out.split(repoUrl).join(redactRepoUrl(repoUrl));
+  return out.replace(/https?:\/\/[^/@\s]+@/gi, (m) =>
+    `${m.slice(0, m.indexOf("://") + 3)}***@`);
+}
+
+function validateGitRepoUrl(raw: string): { url: string; repoName: string } {
+  const url = raw.trim();
+  if (!url) throw new Error("请填 Git 仓库地址。");
+  if (url.length > 500 || /[\s;|&`$<>"'\\(){}]/.test(url) || url.startsWith("-")) {
+    throw new Error("仓库地址格式不对：不要带空格或特殊符号，只填 https://… 或 git@主机:路径 形式的地址。");
+  }
+  let pathPart = "";
+  if (/^https:\/\//i.test(url)) {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch {
+      throw new Error("仓库地址格式不对，请检查 https:// 地址是否完整。");
+    }
+    if (!parsed.hostname || !parsed.pathname || parsed.pathname === "/") {
+      throw new Error("仓库地址缺少仓库路径，比如 https://github.com/owner/repo.git。");
+    }
+    pathPart = parsed.pathname;
+  } else if (/^ssh:\/\//i.test(url)) {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch {
+      throw new Error("仓库地址格式不对，请检查 ssh:// 地址是否完整。");
+    }
+    if (!parsed.hostname || !parsed.pathname || parsed.pathname === "/") {
+      throw new Error("仓库地址缺少仓库路径，比如 ssh://git@github.com/owner/repo.git。");
+    }
+    pathPart = parsed.pathname;
+  } else {
+    // git@github.com:owner/repo.git 形式的 SSH 地址
+    const m = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:([A-Za-z0-9._~/-]+)$/.exec(url);
+    if (!m) {
+      throw new Error("仓库地址只支持 https://… 或 git@主机:路径 两种形式，比如 https://github.com/owner/repo.git 或 git@github.com:owner/repo.git。");
+    }
+    pathPart = m[1]!;
+  }
+  const segments = pathPart.split("/").filter(Boolean);
+  if (segments.includes("..") || !segments.length) {
+    throw new Error("仓库地址路径不对，请检查后重新填写。");
+  }
+  const repoName = segments[segments.length - 1]!.replace(/\.git$/i, "");
+  if (!/^[A-Za-z0-9._-]+$/.test(repoName) || repoName === "." || repoName === "..") {
+    throw new Error("无法从仓库地址识别仓库名，请检查地址。");
+  }
+  return { url, repoName };
+}
+
+function validateGitBranch(raw: string): string {
+  const branch = raw.trim();
+  if (!branch) return "";
+  // git check-ref-format 核心规则：无空格与 ~^:?*[\\、无 ..、无 //、
+  // 不以 / 或 . 开头结尾、段不以 .lock 结尾、无 @{
+  if (
+    branch.length > 200 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) ||
+    branch.includes("..") || branch.includes("//") || branch.includes("@{") ||
+    branch.endsWith("/") || branch.endsWith(".") ||
+    branch.split("/").some((seg) => !seg || seg.startsWith(".") || seg.endsWith(".lock"))
+  ) {
+    throw new Error(`分支名「${branch}」不合法，请按 git 分支名规则填写，比如 main、feature/login。`);
+  }
+  return branch;
+}
+
+// 查询 OpenCode 服务器进程所属用户的家目录：默认项目目录放在
+// 家目录的 workspace 下（不一定是 root，看服务器用哪个用户连接）。
+// 查不到就明确报错，绝不猜 /root 兜底。
+async function queryHomeDirectory(server: ServerRow): Promise<string> {
+  let result: { status: string; exit: number | null; output: string };
+  try {
+    result = await execOcShell(server, 'printf %s "$HOME"', { fetchOutput: true });
+  } catch (e) {
+    throw new Error(
+      `未能查询服务器「${server.name}」的用户家目录：${e instanceof Error ? e.message : String(e)}`);
+  }
+  const home = result.output.trim();
+  const parts = home.split("/").filter((seg) => seg && seg !== ".");
+  if (
+    result.status !== "exited" || result.exit !== 0 ||
+    !home.startsWith("/") || parts.length < 1 || parts.includes("..") ||
+    /[\s\u0000-\u001f\u007f]/.test(home)
+  ) {
+    throw new Error(
+      `未能查询服务器「${server.name}」的用户家目录（$HOME 返回「${home.slice(0, 80) || "空"}」）。` +
+      "请确认 OpenCode 以正常用户启动，或手动填写绝对路径的目标目录。");
+  }
+  return `/${parts.join("/")}`;
+}
+
+// 解析 ~/… 形式的家目录相对路径，返回 ~ 之后的部分；不是这种形式返回 null
+function homeRelativeSuffix(raw: string): string | null {
+  const dir = raw.trim();
+  if (dir === "~") return "";
+  if (!dir.startsWith("~/")) return null;
+  const suffix = dir.slice(2).replace(/\/+$/, "");
+  if (/[\u0000-\u001f\u007f]/.test(suffix) || suffix.split("/").includes("..")) {
+    throw new Error(`工作目录「${dir}」含有 .. 或控制字符，为安全起见不执行。`);
+  }
+  return suffix;
+}
+
+// 克隆前检查目标目录状态：不存在/空目录可克隆；已存在非空或同名文件则中止，
+// 不覆盖、不强删已有代码。
+async function cloneTargetState(
+  server: ServerRow, directory: string,
+): Promise<"absent" | "empty" | "nonempty" | "file"> {
+  const q = shellQuote(directory);
+  const result = await execOcShell(server,
+    `if [ -d ${q} ]; then if [ -n "$(ls -A -- ${q} 2>/dev/null)" ]; then echo __NONEMPTY__; else echo __EMPTY__; fi; ` +
+    `elif [ -e ${q} ]; then echo __FILE__; else echo __ABSENT__; fi`,
+    { fetchOutput: true },
+  );
+  if (result.status !== "exited" || result.exit !== 0) {
+    throw new Error(
+      `未能确认服务器「${server.name}」上目标目录 ${directory} 的状态` +
+      `（状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+      `${result.output ? `：${result.output.slice(0, 200)}` : ""}。`,
+    );
+  }
+  if (result.output.includes("__NONEMPTY__")) return "nonempty";
+  if (result.output.includes("__EMPTY__")) return "empty";
+  if (result.output.includes("__FILE__")) return "file";
+  return "absent";
+}
+
+async function cloneRepoOnServer(
+  ctx: Ctx, server: ServerRow,
+  repoUrl: string, branch: string, directory: string,
+): Promise<void> {
+  const command =
+    `GIT_TERMINAL_PROMPT=0 git clone${branch ? ` --branch ${shellQuote(branch)}` : ""}` +
+    ` -- ${shellQuote(repoUrl)} ${shellQuote(directory)}`;
+  let result: { status: string; exit: number | null; output: string };
+  try {
+    result = await execOcShell(server, command, {
+      commandTimeoutMs: 300000, pollDeadlineMs: 290000, fetchOutput: true,
+    });
+  } catch (e) {
+    const msg = e instanceof OcError && e.kind === "not_found"
+      ? `服务器「${server.name}」的 shell 接口（/api/shell）返回 404，无法克隆。请确认 OpenCode 版本支持 V2 shell 接口。`
+      : `在服务器「${server.name}」上克隆失败：${redactSecrets(e instanceof Error ? e.message : String(e), repoUrl)}`;
+    await log(ctx, {
+      kind: "system", serverId: server.id, status: "error",
+      message: `克隆仓库失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}，目录 ${directory}）：${msg}`.slice(0, 500),
+    });
+    throw new Error(msg);
+  }
+  if (result.status !== "exited" || result.exit !== 0) {
+    const summary = redactSecrets(result.output, repoUrl)
+      .split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 300);
+    const msg =
+      `在服务器「${server.name}」上克隆 ${redactRepoUrl(repoUrl)} 失败` +
+      `（git 状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+      `${summary ? `：${summary}` : ""}。` +
+      "常见原因是地址写错、私有仓库服务器没有权限（需配 SSH 密钥或地址自带令牌）、分支不存在或网络不通。";
+    await log(ctx, {
+      kind: "system", serverId: server.id, status: "error",
+      message: `克隆仓库失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}${branch ? `，分支 ${branch}` : ""}，目录 ${directory}）：${summary}`.slice(0, 500),
+    });
+    throw new Error(msg);
+  }
+  let exists = false;
+  try { exists = await directoryExists(server, directory); } catch { exists = false; }
+  if (!exists) {
+    const msg = `已在服务器「${server.name}」上执行 git clone 且命令成功，但复查时未能确认目录 ${directory} 存在，请登录服务器确认。`;
+    await log(ctx, {
+      kind: "system", serverId: server.id, status: "error",
+      message: `克隆后复查失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}，目录 ${directory}）`,
+    });
+    throw new Error(msg);
+  }
+  await log(ctx, {
+    kind: "system", serverId: server.id, status: "ok",
+    message: `已克隆仓库 ${redactRepoUrl(repoUrl)}${branch ? `（分支 ${branch}）` : ""} 到 ${directory}（服务器「${server.name}」）`,
+  });
 }
 
 async function ensureWorkDirectory(
@@ -608,53 +1017,22 @@ async function ensureWorkDirectory(
     return { directory, created: false };
   }
   // 不存在：用 shell 接口 mkdir -p（幂等，已存在也不报错）
-  let shellInfo: Record<string, unknown>;
-  let shellLocation = "";
+  let mkdirResult: { status: string; exit: number | null; output: string };
   try {
-    const data = await ocFetch(server, "/api/shell", {
-      method: "POST", timeoutMs: 30000,
-      body: {
-        command: `mkdir -p -- ${shellQuote(directory)} && test -d ${shellQuote(directory)}`,
-        cwd: "/", timeout: 30000,
-      },
-    });
-    const wrapped = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
-    const loc = wrapped.location as Record<string, unknown> | undefined;
-    if (loc && typeof loc.directory === "string") shellLocation = loc.directory;
-    shellInfo = unwrapObject(data);
+    mkdirResult = await execOcShell(
+      server, `mkdir -p -- ${shellQuote(directory)} && test -d ${shellQuote(directory)}`,
+    );
   } catch (e) {
     if (e instanceof OcError && e.kind === "not_found") {
       return fail(`服务器「${server.name}」上没有工作目录 ${directory}，且它的 shell 接口（/api/shell）返回 404，无法自动创建。请确认 OpenCode 版本支持 V2 shell 接口，或先登录服务器手动执行 mkdir -p ${directory} 再保存。`);
     }
     return fail(`在服务器「${server.name}」上创建工作目录 ${directory} 失败：${e instanceof Error ? e.message : String(e)}`);
   }
-  // 轮询到命令退出
-  const shellId = typeof shellInfo.id === "string" ? shellInfo.id : "";
-  const deadline = Date.now() + 20000;
-  while (shellInfo.status === "running" && shellId && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 500));
-    try {
-      shellInfo = unwrapObject(await ocFetch(
-        server, `/api/shell/${encodeURIComponent(shellId)}${locationQuery(shellLocation)}`,
-        { timeoutMs: 15000 },
-      ));
-    } catch { break; }
-  }
-  if (shellInfo.status !== "exited" || shellInfo.exit !== 0) {
-    let output = "";
-    if (shellId) {
-      try {
-        const out = unwrapObject(await ocFetch(
-          server, `/api/shell/${encodeURIComponent(shellId)}/output${locationQuery(shellLocation)}`,
-          { timeoutMs: 15000 },
-        ));
-        if (typeof out.output === "string") output = out.output.trim().slice(0, 300);
-      } catch { /* 取不到输出就只报退出码 */ }
-    }
+  if (mkdirResult.status !== "exited" || mkdirResult.exit !== 0) {
     return fail(
       `在服务器「${server.name}」上创建工作目录 ${directory} 失败` +
-      `（mkdir 状态 ${String(shellInfo.status ?? "未知")}${typeof shellInfo.exit === "number" ? `，退出码 ${shellInfo.exit}` : ""}）` +
-      `${output ? `：${output}` : ""}。常见原因是上级目录权限不足或路径下已有同名文件；换一个可写路径，或登录服务器手动 mkdir -p 后再保存。`,
+      `（mkdir 状态 ${mkdirResult.status}${mkdirResult.exit != null ? `，退出码 ${mkdirResult.exit}` : ""}）` +
+      `${mkdirResult.output ? `：${mkdirResult.output.slice(0, 300)}` : ""}。常见原因是上级目录权限不足或路径下已有同名文件；换一个可写路径，或登录服务器手动 mkdir -p 后再保存。`,
     );
   }
   // 复查确认（location 接口在旧版本上若不可用，再用 agent 接口兜底确认）
@@ -1540,7 +1918,7 @@ async function interruptSession(ctx: Ctx, task: TaskRow): Promise<boolean> {
 
 
 // ---------- 经理唤醒发件箱 + 卡死自愈 ----------
-// 背景（曾发生唤醒丢失、任务静默卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
+// 背景（2026-12-30 某项目群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
 // 标记吞掉，经理回合又恰好结束，queued 的评审汇总任务便永远没人推进，
 // presence 还停在「等待评审」数小时。现在完成事件与经理在场彻底解耦：
 // 唤醒先落发件箱（dedupe_key 唯一，同一轮交付只唤醒一次，新一轮交付
@@ -1956,9 +2334,9 @@ async function spawnManager(
   const autoAccept = wakeGroup?.autoAccept ?? false;
   const autoDispatch = (await getSetting(ctx, "auto_dispatch", "1")) === "1";
   const prompt = [
-    `你是 Aegis，研发中心空间（slug: aegisforge）的研发经理。项目群 #${groupId} 有新情况（消息 #${messageId}，触发原因：${reason}）。`,
+    `你是 Aegis，研发中心空间（slug: yan-fa-zhong-xin）的研发经理。项目群 #${groupId} 有新情况（消息 #${messageId}，触发原因：${reason}）。`,
     "",
-    "请用 artifact.invoke_action 工具调用本空间（slug 填 aegisforge）的动作来工作，不要只在聊天里回复。可用动作：",
+    "请用 artifact.invoke_action 工具调用本空间（slug 填 yan-fa-zhong-xin）的动作来工作，不要只在聊天里回复。可用动作：",
     "- agentGetContext {groupId}：读群目标、群工作目录、成员角色（含服务器/模型绑定与专长）、最近消息、附件特征包、现有任务。先调用它。",
     "- agentSetPresence {status, note, taskId?}：更新你在大厅的状态（thinking/parsing/meeting/reviewing/waiting_approval/working/idle/error）。开始工作先设 thinking，结束设 idle。",
     "- analyzeAttachment {attachmentId}：附件特征未解析时调用（图片/视频帧由服务端解析）。",
@@ -2232,6 +2610,20 @@ export const Actions = {
     },
   }),
 
+  serverHomeDirectory: defineAction({
+    description: "查询一台 OpenCode 服务器进程所属用户的家目录（shell 接口 printf $HOME），供新建群克隆/空目录默认路径 ~/workspace/<项目> 预览展开；查不到明确报错，不猜 /root。",
+    request: z.object({ id: z.number() }),
+    response: z.object({ home: z.string(), serverName: z.string() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const [server] = await dbOf(ctx).select().from(schema.opencodeServers)
+        .where(eq(schema.opencodeServers.id, args.id));
+      if (!server) throw new Error("服务器不存在。");
+      const home = await queryHomeDirectory(server);
+      return { home, serverName: server.name };
+    },
+  }),
+
   testServer: defineAction({
     description: "测试 OpenCode 服务器连接并同步版本与模型列表（Basic Auth，用户名 opencode）。",
     request: z.object({ id: z.number() }),
@@ -2394,6 +2786,9 @@ export const Actions = {
         autoAccept: z.boolean(), pinned: z.boolean(), sortOrder: z.number(),
         memberIds: z.array(z.number()), activeTasks: z.number(),
         lastMessage: z.string(), lastAt: z.string().nullable(),
+        // 删群时「同时删除项目目录」选项用：目标服务器与不能删的原因（服务端算好）
+        directoryServers: z.array(z.object({ id: z.number(), name: z.string() })),
+        directoryDeleteBlockReason: z.string(),
       })),
     }),
     async handler(ctx) {
@@ -2406,6 +2801,7 @@ export const Actions = {
       for (const g of groups) {
         const [last] = await db.select().from(schema.messages)
           .where(eq(schema.messages.groupId, g.id)).orderBy(desc(schema.messages.id)).limit(1);
+        const deletion = await groupDirectoryDeletion(ctx, g);
         out.push({
           id: g.id, name: g.name, goal: g.goal, workDirectory: g.workDirectory, isExample: g.isExample,
           autoAccept: g.autoAccept, pinned: g.pinned, sortOrder: g.sortOrder,
@@ -2413,6 +2809,8 @@ export const Actions = {
           activeTasks: tasks.filter((t) => t.groupId === g.id && ["running", "queued", "review", "rework", "pending_analysis", "parsing"].includes(t.status)).length,
           lastMessage: last ? `${last.senderName}：${last.content.slice(0, 60)}` : "",
           lastAt: last ? last.createdAt.toISOString() : null,
+          directoryServers: deletion.servers.map((srv) => ({ id: srv.id, name: srv.name })),
+          directoryDeleteBlockReason: deletion.blockReason,
         });
       }
       return { groups: out };
@@ -2420,7 +2818,7 @@ export const Actions = {
   }),
 
   saveGroup: defineAction({
-    description: "新建或编辑项目群：成员（经理默认在群内）、OpenCode 工作目录（保存时自动检查/创建）与自动验收开关（开启后全自动：经理评审通过直接完成，OpenCode 权限也由经理决策（红线策略兜底），不等用户介入）。开启时已有待验收任务一并自动验收。",
+    description: "新建或编辑项目群：成员（经理默认在群内）、OpenCode 工作目录（保存时自动检查/创建）与自动验收开关（开启后全自动：经理评审通过直接完成，OpenCode 权限也由经理决策（红线策略兜底），不等用户介入）。开启时已有待验收任务一并自动验收。新建群可传 cloneRepoUrl/cloneBranch 克隆现成 Git 仓库到工作目录（经成员绑定服务器 shell 接口 git clone，目标已存在非空则中止不覆盖，失败不建群；编辑已有群不支持重新克隆）。",
     request: z.object({
       id: z.number().nullable().default(null),
       name: z.string().trim().min(1, "请填群名称").max(60),
@@ -2428,55 +2826,208 @@ export const Actions = {
       workDirectory: z.string().trim().max(500).default(""),
       autoAccept: z.boolean().default(false),
       memberIds: z.array(z.number()).max(50).default([]),
+      cloneRepoUrl: z.string().trim().max(500).default(""),
+      cloneBranch: z.string().trim().max(200).default(""),
     }),
     response: z.object({ id: z.number(), directoryMessage: z.string() }),
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = dbOf(ctx);
-      const workDirectory = args.workDirectory ? normalizeWorkDirectory(args.workDirectory) : "";
+      // 克隆模式（仅新建群）：先校验仓库地址/分支。目标目录默认
+      // ~/workspace/<仓库名>，保存时按每台绑定服务器进程用户的家目录展开
+      // （不一定是 root），群里存展开后的绝对路径。编辑已有群不重新克隆。
+      const cloning = !!args.cloneRepoUrl;
+      let cloneUrl = "";
+      let cloneBranch = "";
+      let cloneRepoName = "";
+      if (cloning) {
+        if (args.id) {
+          throw new Error("编辑已有群不支持重新克隆（避免覆盖已有代码）。要克隆新仓库请新建群。");
+        }
+        const validated = validateGitRepoUrl(args.cloneRepoUrl);
+        cloneUrl = validated.url;
+        cloneRepoName = validated.repoName;
+        cloneBranch = validateGitBranch(args.cloneBranch);
+      } else if (args.cloneBranch) {
+        throw new Error("填了克隆分支但没有仓库地址，请补上仓库地址或清空分支。");
+      }
+      const rawDirectory = cloning
+        ? (args.workDirectory || `~/workspace/${cloneRepoName}`)
+        : args.workDirectory;
+      const homeSuffix = rawDirectory ? homeRelativeSuffix(rawDirectory) : null;
+      if (homeSuffix != null && cloning && homeSuffix.split("/").filter(Boolean).length < 2) {
+        throw new Error("克隆目标目录请填到具体项目一层，比如 ~/workspace/my-app。");
+      }
+      if (homeSuffix != null && !homeSuffix) {
+        throw new Error("工作目录不能只填 ~，请填到具体项目一层，比如 ~/workspace/my-app。");
+      }
+      // 手填绝对路径立即校验；~/… 等查到各服务器家目录后再展开校验
+      let workDirectory = homeSuffix != null
+        ? rawDirectory
+        : cloning
+          ? validateDeletableWorkDirectory(rawDirectory, "克隆")
+          : rawDirectory ? normalizeWorkDirectory(rawDirectory) : "";
       const manager = await managerRole(ctx);
       const memberIds = [...new Set([...(manager ? [manager.id] : []), ...args.memberIds])];
       const [oldGroup] = args.id
         ? await db.select().from(schema.groups).where(eq(schema.groups.id, args.id))
         : [];
-      // 保存前先到成员角色绑定的每台服务器上确认/创建工作目录：
-      // 目录改了却创建失败 → 不保存、明确报错；目录没改只是服务器暂时连不上
-      // → 照常保存其他设置，但把「未能确认」明确告诉用户，不假报成功。
-      let directoryMessage = "";
-      if (workDirectory) {
+      const boundServers = async (): Promise<ServerRow[]> => {
         const memberRoles = memberIds.length
           ? await db.select().from(schema.roles).where(inArray(schema.roles.id, memberIds))
           : [];
         const serverIds = [...new Set(
           memberRoles.filter((r) => !r.isManager && r.serverId).map((r) => r.serverId!),
         )];
-        const servers = serverIds.length
-          ? (await db.select().from(schema.opencodeServers)
-              .where(inArray(schema.opencodeServers.id, serverIds)))
-              .filter((s) => s.enabled)
-          : [];
+        if (!serverIds.length) return [];
+        return (await db.select().from(schema.opencodeServers)
+          .where(inArray(schema.opencodeServers.id, serverIds)))
+          .filter((srv) => srv.enabled);
+      };
+      // 每台服务器的目标目录：手填绝对路径各台相同；~/… 各按自己用户家目录展开。
+      // 家目录查不到明确报错中止，不猜 /root。
+      const directoryPlans = async (
+        servers: ServerRow[], verb: string,
+      ): Promise<{ srv: ServerRow; directory: string }[]> => {
+        if (homeSuffix == null) {
+          return servers.map((srv) => ({ srv, directory: workDirectory }));
+        }
+        const results = await Promise.allSettled(servers.map(async (srv) => {
+          const home = await queryHomeDirectory(srv);
+          const expanded = `${home}/${homeSuffix}`;
+          return {
+            srv,
+            directory: cloning
+              ? validateDeletableWorkDirectory(expanded, "克隆")
+              : normalizeWorkDirectory(expanded),
+          };
+        }));
+        const failures = results
+          .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+          .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+        if (failures.length) {
+          throw new Error(`${verb}失败，群未${args.id ? "保存" : "创建"}：${failures.join("；")}`);
+        }
+        return results
+          .filter((r): r is PromiseFulfilledResult<{ srv: ServerRow; directory: string }> =>
+            r.status === "fulfilled")
+          .map((r) => r.value);
+      };
+      // 保存前先到成员角色绑定的每台服务器上确认/创建工作目录：
+      // 目录改了却创建失败 → 不保存、明确报错；目录没改只是服务器暂时连不上
+      // → 照常保存其他设置，但把「未能确认」明确告诉用户，不假报成功。
+      let directoryMessage = "";
+      if (cloning) {
+        // 克隆到群成员绑定的每台启用服务器；任一台失败中止建群，
+        // 已克隆成功的那台保留并在错误信息中说明。先全查冲突再克隆，
+        // 目标已存在非空绝不覆盖、不强删。
+        const servers = await boundServers();
         if (!servers.length) {
+          throw new Error(
+            "克隆失败，群未创建：群内还没有绑定 OpenCode 服务器的角色（或绑定的服务器已停用）。" +
+            "先拉一个已绑定服务器的角色进群，或改用「新建空目录」。",
+          );
+        }
+        const plans = await directoryPlans(servers, "克隆");
+        const stateResults = await Promise.allSettled(
+          plans.map(async (plan) => ({ ...plan, state: await cloneTargetState(plan.srv, plan.directory) })),
+        );
+        const stateProblems: string[] = [];
+        for (const r of stateResults) {
+          if (r.status === "rejected") {
+            stateProblems.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+          } else if (r.value.state === "nonempty") {
+            stateProblems.push(
+              `服务器「${r.value.srv.name}」上目标目录 ${r.value.directory} 已存在且非空，不覆盖已有代码。请换一个目标目录。`);
+          } else if (r.value.state === "file") {
+            stateProblems.push(
+              `服务器「${r.value.srv.name}」上 ${r.value.directory} 已存在同名文件，无法克隆到这里。请换一个目标目录。`);
+          }
+        }
+        if (stateProblems.length) {
+          throw new Error(`克隆失败，群未创建：${stateProblems.join("；")}`);
+        }
+        // 先把 workspace（目标上级目录）建好，没有就自动 mkdir -p 创建
+        const mkdirResults = await Promise.allSettled(plans.map(async (plan) => {
+          const parent = plan.directory.slice(0, plan.directory.lastIndexOf("/")) || "/";
+          const result = await execOcShell(plan.srv, `mkdir -p -- ${shellQuote(parent)}`, {
+            fetchOutput: true,
+          });
+          if (result.status !== "exited" || result.exit !== 0) {
+            throw new Error(
+              `在服务器「${plan.srv.name}」上创建目录 ${parent} 失败` +
+              `（状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+              `${result.output ? `：${result.output.slice(0, 200)}` : ""}。`);
+          }
+          return plan;
+        }));
+        const mkdirFailures = mkdirResults
+          .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+          .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+        if (mkdirFailures.length) {
+          throw new Error(`克隆失败，群未创建：${mkdirFailures.join("；")}`);
+        }
+        const cloneResults = await Promise.allSettled(
+          plans.map(async (plan) => {
+            await cloneRepoOnServer(ctx, plan.srv, cloneUrl, cloneBranch, plan.directory);
+            return plan;
+          }),
+        );
+        const succeeded = cloneResults
+          .filter((r): r is PromiseFulfilledResult<{ srv: ServerRow; directory: string }> =>
+            r.status === "fulfilled")
+          .map((r) => r.value);
+        const failures = cloneResults
+          .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+          .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+        if (failures.length) {
+          throw new Error(
+            `克隆失败，群未创建：${failures.join("；")}` +
+            (succeeded.length
+              ? `已在${succeeded.map((x) => `服务器「${x.srv.name}」的 ${x.directory}`).join("、")}克隆成功并保留，重试前请换目标目录或先处理那份代码。`
+              : "改好地址/分支/权限后可直接重试。"),
+          );
+        }
+        // 群里存展开后的绝对路径（多台家目录不同时以第一台为准，消息里逐台列明）
+        workDirectory = plans[0]!.directory;
+        const distinctDirs = [...new Set(plans.map((x) => x.directory))];
+        directoryMessage =
+          `已克隆仓库 ${redactRepoUrl(cloneUrl)}${cloneBranch ? `（分支 ${cloneBranch}）` : ""} 到 ` +
+          (distinctDirs.length === 1
+            ? `${workDirectory}（服务器：${plans.map((x) => x.srv.name).join("、")}）。`
+            : `${plans.map((x) => `服务器「${x.srv.name}」的 ${x.directory}`).join("、")}。群工作目录按第一台保存为 ${workDirectory}。`);
+      } else if (workDirectory) {
+        const servers = await boundServers();
+        if (!servers.length) {
+          if (homeSuffix != null) {
+            throw new Error(
+              `工作目录 ${rawDirectory} 需要按绑定服务器的用户家目录展开，但群内还没有绑定 OpenCode 服务器的角色（或绑定的服务器已停用）。` +
+              "先拉一个已绑定服务器的角色进群，或改填绝对路径。群未保存。",
+            );
+          }
           directoryMessage = `工作目录 ${workDirectory} 已保存，但群内还没有绑定 OpenCode 服务器的角色，未能到服务器上确认/创建；绑定角色后，保存群设置或派活前会自动检查并创建。`;
         } else {
+          const plans = await directoryPlans(servers, "保存");
           const results: string[] = [];
-          for (const server of servers) {
+          for (const plan of plans) {
             try {
-              const ensured = await ensureWorkDirectory(ctx, server, workDirectory, {
+              const ensured = await ensureWorkDirectory(ctx, plan.srv, plan.directory, {
                 groupId: args.id ?? undefined, logExists: true,
               });
               results.push(ensured.created
-                ? `已在服务器「${server.name}」上自动创建`
-                : `已确认在服务器「${server.name}」上存在`);
+                ? `已在服务器「${plan.srv.name}」上自动创建 ${plan.directory}`
+                : `已确认在服务器「${plan.srv.name}」上存在 ${plan.directory}`);
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
-              if (!oldGroup || oldGroup.workDirectory !== workDirectory) {
+              if (!oldGroup || oldGroup.workDirectory !== plan.directory) {
                 throw new Error(`工作目录未能确认/创建，群设置未保存：${msg}`);
               }
-              directoryMessage = `群设置已保存，但工作目录 ${workDirectory} 未能确认：${msg}`;
+              directoryMessage = `群设置已保存，但工作目录 ${plan.directory} 未能确认：${msg}`;
             }
           }
+          workDirectory = plans[0]!.directory;
           if (!directoryMessage && results.length) {
-            directoryMessage = `工作目录 ${workDirectory} ${results.join("；")}。`;
+            directoryMessage = `工作目录 ${results.join("；")}。`;
           }
         }
       }
@@ -2596,12 +3147,48 @@ export const Actions = {
   }),
 
   deleteGroup: defineAction({
-    description: "删除项目群及其消息、任务记录。",
-    request: z.object({ id: z.number() }),
-    response: z.object({ ok: z.boolean() }),
+    description: "删除项目群及其消息、任务记录。可选同时删除服务器上的项目工作目录（deleteDirectory=true）：先经群成员绑定的每台启用 OpenCode 服务器 shell 接口 rm -rf 删除群配置的工作目录（路径硬校验：拒系统目录/过浅/含 ..，共用目录不删），全部成功才删群；任一台失败则中止删群并报错，可取消勾选后重试只删群。",
+    request: z.object({
+      id: z.number(),
+      deleteDirectory: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      directoryDeleted: z.boolean(), directory: z.string(),
+      servers: z.array(z.string()),
+    }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = dbOf(ctx);
+      const [group] = await db.select().from(schema.groups)
+        .where(eq(schema.groups.id, args.id));
+      if (!group) throw new Error("群不存在，可能已经删除了。");
+      let directoryDeleted = false;
+      let directory = "";
+      let serverNames: string[] = [];
+      if (args.deleteDirectory) {
+        // 先删目录、全部成功再删群；失败中止，群保留，用户可取消勾选重试
+        const deletion = await groupDirectoryDeletion(ctx, group);
+        if (deletion.blockReason) {
+          throw new Error(`项目目录未删除，群也未删除：${deletion.blockReason}`);
+        }
+        directory = deletion.directory;
+        serverNames = deletion.servers.map((srv) => srv.name);
+        const results = await Promise.allSettled(
+          deletion.servers.map((srv) =>
+            deleteWorkDirectoryOnServer(ctx, srv, directory, group.id)),
+        );
+        const failures = results
+          .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+          .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+        if (failures.length) {
+          throw new Error(
+            `项目目录删除失败，群未删除：${failures.join("；")}` +
+            "处理好后重试，或取消勾选「同时删除项目目录」只删群。",
+          );
+        }
+        directoryDeleted = true;
+      }
       await runBatch(ctx, [
         db.delete(schema.messages).where(eq(schema.messages.groupId, args.id)),
         db.delete(schema.tasks).where(eq(schema.tasks.groupId, args.id)),
@@ -2610,8 +3197,20 @@ export const Actions = {
         db.delete(schema.groupMembers).where(eq(schema.groupMembers.groupId, args.id)),
         db.delete(schema.groups).where(eq(schema.groups.id, args.id)),
       ]);
+      await log(ctx, {
+        kind: "system", groupId: args.id, status: "ok",
+        message: directoryDeleted
+          ? `已删除群「${group.name}」，项目目录 ${directory} 已从服务器（${serverNames.join("、")}）删除`
+          : `已删除群「${group.name}」（未删除服务器上的项目目录）`,
+      });
       invalidateLive(ctx);
-      return { ok: true };
+      return {
+        ok: true,
+        message: directoryDeleted
+          ? `群已删除，项目目录已删除：${directory}（服务器：${serverNames.join("、")}）`
+          : "群已删除。",
+        directoryDeleted, directory, servers: serverNames,
+      };
     },
   }),
 
@@ -3093,7 +3692,7 @@ export const Actions = {
       if (card.decision) {
         return { ok: true, message: "这个权限请求已经处理过了。" };
       }
-      const label = await replyPermissionCore(ctx, msg, card, args.decision, "owner", "");
+      const label = await replyPermissionCore(ctx, msg, card, args.decision, "用户", "");
       return { ok: true, message: `${label}，${card.roleName} 会继续执行。` };
     },
   }),
@@ -3364,7 +3963,7 @@ export const Actions = {
         message: status === "review"
           ? (fresh?.result ?? "").slice(0, 4000)
           : status === "running"
-            ? "还在 OpenCode 里执行（或等待 所有者审批权限），稍后再同步。"
+            ? "还在 OpenCode 里执行（或等待 用户 审批权限），稍后再同步。"
             : "OpenCode 执行未完成，详情已回写群聊。",
       };
     },

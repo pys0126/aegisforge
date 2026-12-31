@@ -13,6 +13,8 @@ const ACTION_TIMEOUT_MS: Record<string, number> = {
   analyzeAttachment: 240_000, // 多媒体特征解析（模型推理）
   uploadAttachment: 240_000, // 大附件上传 + 解析
   postMessage: 90_000, // 落库 + 唤醒经理 Agent
+  deleteGroup: 180_000, // 可选同时到多台服务器 rm -rf 删项目目录
+  saveGroup: 360_000, // 新建群克隆 Git 仓库可能要几分钟（服务端克隆上限 5 分钟）
 };
 const DEFAULT_TIMEOUT_MS = 20_000; // 保存/删除/列表等纯数据库操作，正常毫秒级
 
