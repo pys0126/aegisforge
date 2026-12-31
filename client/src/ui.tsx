@@ -55,7 +55,7 @@ export function Badge({ text, status }: { text: string; status: string }) {
   const c = statusColor(status);
   return (
     <span
-      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap"
+      className="inline-flex h-5 shrink-0 items-center gap-1 self-center rounded-full px-2 text-xs leading-none font-medium whitespace-nowrap"
       style={{ color: c, background: `color-mix(in srgb, ${c} 12%, transparent)` }}
     >
       <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: c }} aria-hidden />

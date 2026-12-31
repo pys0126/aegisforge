@@ -539,10 +539,15 @@ function locationQuery(directory: string): string {
 
 // ---------- 工作目录检查与自动创建 ----------
 // 机制（按官方 V2 OpenAPI 核对）：没有直接建目录的接口；
-// 1) GET /api/location?location[directory]= 检查目录是否存在（不存在返回 404）；
-// 2) 不存在则 POST /api/shell 在服务器上执行 mkdir -p（直连 API，不经 Agent，
-//    不走权限审批卡），轮询 Shell.Info 到退出并看退出码；
-// 3) 再查一次确认存在才算成功。路径先规范化校验，拼进 shell 前单引号转义。
+// 1) 目录是否存在用 POST /api/shell 执行 test 并回显标记确认（直连 API，
+//    不经 Agent，不走权限审批卡）。不能用 GET /api/location 复查：它只是
+//    「解析位置」，目录删掉后已解析过的位置仍可能返回 200（2026-12-31
+//    真机删测试群：rm 退出码 0、目录已删，location 复查却报仍存在，
+//    导致删群被中止）；shell 接口 404（旧版本）时才退回 location 判断；
+// 2) 不存在则 POST /api/shell 执行 mkdir -p，轮询 Shell.Info 到终态
+//    （exited/timeout/killed）并看退出码，失败带 stderr 摘要；
+// 3) 再用 shell test 查一次确认存在才算成功。路径先规范化校验，
+//    拼进 shell 前单引号转义。
 function normalizeWorkDirectory(raw: string): string {
   const dir = raw.trim();
   if (!dir) throw new Error("工作目录为空。");
@@ -570,19 +575,18 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-async function directoryExists(server: ServerRow, directory: string): Promise<boolean> {
-  try {
-    await ocFetch(server, `/api/location${locationQuery(directory)}`, { timeoutMs: 15000 });
-    return true;
-  } catch (e) {
-    if (e instanceof OcError && e.kind === "not_found") return false;
-    throw e;
-  }
+// 错误文案压成单行并限长：SDK 只透传单行、≤500 字的 action 自有错误，
+// 带换行或超长的会被换成英文通用提示，用户看不到真实原因。
+function oneLine(text: string, max = 460): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
 // 在 OpenCode 服务器上直连执行一条 shell 命令（POST /api/shell，不经 Agent、
-// 不走权限审批卡），轮询 Shell.Info 到退出并回退出码与输出。
-// mkdir -p 建目录与删群时 rm -rf 删目录共用这一条通道。
+// 不走权限审批卡），轮询 Shell.Info 到终态（exited/timeout/killed）才返回，
+// 回退出码与输出（stdout+stderr 合并，取尾部，报错摘要在末尾）。
+// mkdir -p 建目录、git clone 与删群时 rm -rf 删目录共用这一条通道。
+// cwd 固定 "/"：命令里一律用绝对路径，不依赖、也不落在被删/被建的目录里。
 async function execOcShell(
   server: ServerRow, command: string,
   opts: { commandTimeoutMs?: number; pollDeadlineMs?: number; fetchOutput?: boolean } = {},
@@ -598,23 +602,52 @@ async function execOcShell(
   let shellInfo = unwrapObject(data);
   const shellId = typeof shellInfo.id === "string" ? shellInfo.id : "";
   const deadline = Date.now() + (opts.pollDeadlineMs ?? 20000);
+  // 轮询到终态：单次查询失败（网络抖动/location 不匹配）不等于命令结束，
+  // 先带 location 查、失败再不带 location 查，连败 3 次才放弃轮询，
+  // 避免命令还没跑完就拿 running/旧状态去复查或误判失败。
+  let pollFailures = 0;
   while (shellInfo.status === "running" && shellId && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 400));
     try {
       shellInfo = unwrapObject(await ocFetch(
         server, `/api/shell/${encodeURIComponent(shellId)}${locationQuery(shellLocation)}`,
         { timeoutMs: 15000 },
       ));
-    } catch { break; }
+      pollFailures = 0;
+    } catch {
+      try {
+        shellInfo = unwrapObject(await ocFetch(
+          server, `/api/shell/${encodeURIComponent(shellId)}`, { timeoutMs: 15000 },
+        ));
+        pollFailures = 0;
+      } catch {
+        pollFailures += 1;
+        if (pollFailures >= 3) break;
+      }
+    }
   }
   let output = "";
   if (shellId && (opts.fetchOutput || shellInfo.status !== "exited" || shellInfo.exit !== 0)) {
+    const outputPath = (cursor?: number) => {
+      const params: string[] = [];
+      if (shellLocation) params.push(`location[directory]=${encodeURIComponent(shellLocation)}`);
+      if (cursor != null && cursor > 0) params.push(`cursor=${cursor}`);
+      return `/api/shell/${encodeURIComponent(shellId)}/output${params.length ? `?${params.join("&")}` : ""}`;
+    };
     try {
-      const out = unwrapObject(await ocFetch(
-        server, `/api/shell/${encodeURIComponent(shellId)}/output${locationQuery(shellLocation)}`,
-        { timeoutMs: 15000 },
-      ));
-      if (typeof out.output === "string") output = out.output.trim().slice(0, 2000);
+      let out = unwrapObject(await ocFetch(server, outputPath(), { timeoutMs: 15000 }));
+      if (typeof out.output === "string") output = out.output;
+      // 输出分页：truncated 时按 size 跳到尾部再取一页，stderr 在末尾
+      const size = typeof out.size === "number" ? out.size : 0;
+      if (out.truncated === true && size > output.length) {
+        try {
+          out = unwrapObject(await ocFetch(
+            server, outputPath(Math.max(0, size - 65536)), { timeoutMs: 15000 },
+          ));
+          if (typeof out.output === "string" && out.output) output = out.output;
+        } catch { /* 取不到尾页就用已取到的 */ }
+      }
+      output = output.trim().slice(-2000);
     } catch { /* 取不到输出就只报退出码 */ }
   }
   return {
@@ -622,6 +655,53 @@ async function execOcShell(
     exit: typeof shellInfo.exit === "number" ? shellInfo.exit : null,
     output,
   };
+}
+
+// 目录是否真的在文件系统上：shell test -d 回显标记为准（见上方 location
+// 缓存误报说明）。shell 接口 404（旧版本无 V2 shell）时退回 location 判断。
+async function directoryExists(server: ServerRow, directory: string): Promise<boolean> {
+  const q = shellQuote(directory);
+  try {
+    const result = await execOcShell(server,
+      `if [ -d ${q} ]; then echo __DIR_EXISTS__; else echo __DIR_ABSENT__; fi`,
+      { fetchOutput: true });
+    if (result.status === "exited" && result.exit === 0) {
+      if (result.output.includes("__DIR_EXISTS__")) return true;
+      if (result.output.includes("__DIR_ABSENT__")) return false;
+    }
+    throw new Error(
+      `未能确认服务器「${server.name}」上目录 ${directory} 是否存在` +
+      `（shell 状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+      `${result.output ? `：${oneLine(result.output, 200)}` : ""}。`);
+  } catch (e) {
+    if (e instanceof OcError && e.kind === "not_found") {
+      try {
+        await ocFetch(server, `/api/location${locationQuery(directory)}`, { timeoutMs: 15000 });
+        return true;
+      } catch (e2) {
+        if (e2 instanceof OcError && e2.kind === "not_found") return false;
+        throw e2;
+      }
+    }
+    throw e;
+  }
+}
+
+// 路径是否已彻底不存在（文件/目录/悬空软链都不算删净）：删目录后复查专用。
+async function pathAbsent(server: ServerRow, directory: string): Promise<boolean> {
+  const q = shellQuote(directory);
+  const result = await execOcShell(server,
+    `if [ -e ${q} ] || [ -L ${q} ]; then echo __PATH_PRESENT__; else echo __PATH_ABSENT__; fi`,
+    { fetchOutput: true });
+  if (result.status !== "exited" || result.exit !== 0) {
+    throw new Error(
+      `复查目录 ${directory} 时 shell 未正常完成` +
+      `（状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+      `${result.output ? `：${oneLine(result.output, 200)}` : ""}。`);
+  }
+  if (result.output.includes("__PATH_ABSENT__")) return true;
+  if (result.output.includes("__PATH_PRESENT__")) return false;
+  throw new Error(`复查目录 ${directory} 时 shell 没有回显标记，无法确认是否删净。`);
 }
 
 // 删目录前的硬性路径校验：只允许删群配置里那个具体的项目目录本身。
@@ -658,62 +738,73 @@ function validateDeletableWorkDirectory(raw: string, verb = "删除"): string {
   return normalized;
 }
 
-// 在一台服务器上 rm -rf 删除群工作目录并复查确认不存在。
-// 命令只有这一条、路径单引号转义，不拼接到其他命令；
-// 目录本不存在时 rm -rf 退出码也是 0，按成功处理（可安全重试）。
+// 在一台服务器上 rm -rf 删除群工作目录，并用 shell test 复查确认不存在
+// （不用 /api/location：已解析位置在目录删除后仍可能返回 200，见上方说明）。
+// 命令只有 rm 这一条、路径单引号转义、cwd 在 "/"，不拼接到其他命令；
+// 等命令到终态、校验退出码，失败把 stderr 摘要带进日志与错误信息；
+// rm 成功但复查仍在时隔 1 秒再 rm 一次（幂等）再复查，仍在才报错中止删群。
+// 目录本不存在时 rm -rf 退出码也是 0、复查为不存在，按成功处理（可安全重试）。
 async function deleteWorkDirectoryOnServer(
   ctx: Ctx, server: ServerRow, directory: string, groupId: number,
 ): Promise<void> {
   const fail = async (message: string): Promise<never> => {
+    const flat = oneLine(message);
     await log(ctx, {
       kind: "system", groupId, serverId: server.id, status: "error",
-      message: `删除群项目目录失败（服务器「${server.name}」，目录 ${directory}）：${message}`.slice(0, 500),
+      message: `删除群项目目录失败（服务器「${server.name}」，目录 ${directory}）：${flat}`.slice(0, 500),
     });
-    throw new Error(message);
+    throw new Error(flat);
   };
-  let result: { status: string; exit: number | null; output: string };
-  try {
-    result = await execOcShell(server, `rm -rf -- ${shellQuote(directory)}`, {
-      commandTimeoutMs: 120000, pollDeadlineMs: 110000,
-    });
-  } catch (e) {
-    if (e instanceof OcError && e.kind === "not_found") {
+  let lastOutput = "";
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    let result: { status: string; exit: number | null; output: string };
+    try {
+      result = await execOcShell(server, `rm -rf -- ${shellQuote(directory)}`, {
+        commandTimeoutMs: 120000, pollDeadlineMs: 110000, fetchOutput: true,
+      });
+    } catch (e) {
+      if (e instanceof OcError && e.kind === "not_found") {
+        return fail(
+          `服务器「${server.name}」的 shell 接口（/api/shell）返回 404，无法删除目录 ${directory}。` +
+          "请确认 OpenCode 版本支持 V2 shell 接口，或登录服务器手动删除后再删群。",
+        );
+      }
       return fail(
-        `服务器「${server.name}」的 shell 接口（/api/shell）返回 404，无法删除目录 ${directory}。` +
-        "请确认 OpenCode 版本支持 V2 shell 接口，或登录服务器手动删除后再删群。",
+        `在服务器「${server.name}」上删除目录 ${directory} 失败：${e instanceof Error ? e.message : String(e)}`,
       );
     }
-    return fail(
-      `在服务器「${server.name}」上删除目录 ${directory} 失败：${e instanceof Error ? e.message : String(e)}`,
-    );
+    lastOutput = result.output;
+    if (result.status !== "exited" || result.exit !== 0) {
+      return fail(
+        `在服务器「${server.name}」上删除目录 ${directory} 失败` +
+        `（rm 状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
+        `${result.output ? `：${oneLine(result.output, 300)}` : ""}。常见原因是权限不足或有文件被占用。`,
+      );
+    }
+    // 复查确认真的没了（shell test ! -e 回显标记），不假报成功
+    let absent: boolean;
+    try {
+      absent = await pathAbsent(server, directory);
+    } catch (e) {
+      return fail(
+        `已在服务器「${server.name}」上执行 rm -rf ${directory} 且命令成功，` +
+        `但复查时未能确认目录已删除：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    if (absent) {
+      await log(ctx, {
+        kind: "system", groupId, serverId: server.id, status: "ok",
+        message: `已删除群项目目录：${directory}（服务器「${server.name}」，rm -rf 退出码 0，shell test 复查不存在${attempt > 1 ? "，第二次尝试" : ""}）`,
+      });
+      return;
+    }
+    if (attempt === 1) await new Promise((r) => setTimeout(r, 1000));
   }
-  if (result.status !== "exited" || result.exit !== 0) {
-    return fail(
-      `在服务器「${server.name}」上删除目录 ${directory} 失败` +
-      `（rm 状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
-      `${result.output ? `：${result.output.slice(0, 300)}` : ""}。常见原因是权限不足或有文件被占用。`,
-    );
-  }
-  // 复查确认真的没了，不假报成功
-  let stillThere: boolean;
-  try {
-    stillThere = await directoryExists(server, directory);
-  } catch (e) {
-    return fail(
-      `已在服务器「${server.name}」上执行 rm -rf ${directory} 且命令成功，` +
-      `但复查时未能确认目录已删除：${e instanceof Error ? e.message : String(e)}`,
-    );
-  }
-  if (stillThere) {
-    return fail(
-      `已在服务器「${server.name}」上执行 rm -rf ${directory}，但复查时目录仍存在，` +
-      "可能有进程在占用或权限不足，请登录服务器确认。",
-    );
-  }
-  await log(ctx, {
-    kind: "system", groupId, serverId: server.id, status: "ok",
-    message: `已删除群项目目录：${directory}（服务器「${server.name}」，rm -rf）`,
-  });
+  return fail(
+    `已在服务器「${server.name}」上两次执行 rm -rf ${directory}（退出码均为 0），` +
+    `但 shell 复查时目录仍存在${lastOutput ? `，rm 输出：${oneLine(lastOutput, 200)}` : ""}。` +
+    "可能有进程在占用或权限不足，请登录服务器确认。",
+  );
 }
 
 // 一个群「同时删除项目目录」的可行性：目标服务器（群成员绑定的启用服务器）
@@ -928,7 +1019,7 @@ async function cloneTargetState(
     throw new Error(
       `未能确认服务器「${server.name}」上目标目录 ${directory} 的状态` +
       `（状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
-      `${result.output ? `：${result.output.slice(0, 200)}` : ""}。`,
+      `${result.output ? `：${oneLine(result.output, 200)}` : ""}。`,
     );
   }
   if (result.output.includes("__NONEMPTY__")) return "nonempty";
@@ -957,7 +1048,7 @@ async function cloneRepoOnServer(
       kind: "system", serverId: server.id, status: "error",
       message: `克隆仓库失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}，目录 ${directory}）：${msg}`.slice(0, 500),
     });
-    throw new Error(msg);
+    throw new Error(oneLine(msg));
   }
   if (result.status !== "exited" || result.exit !== 0) {
     const summary = redactSecrets(result.output, repoUrl)
@@ -971,7 +1062,7 @@ async function cloneRepoOnServer(
       kind: "system", serverId: server.id, status: "error",
       message: `克隆仓库失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}${branch ? `，分支 ${branch}` : ""}，目录 ${directory}）：${summary}`.slice(0, 500),
     });
-    throw new Error(msg);
+    throw new Error(oneLine(msg));
   }
   let exists = false;
   try { exists = await directoryExists(server, directory); } catch { exists = false; }
@@ -981,7 +1072,7 @@ async function cloneRepoOnServer(
       kind: "system", serverId: server.id, status: "error",
       message: `克隆后复查失败（服务器「${server.name}」，仓库 ${redactRepoUrl(repoUrl)}，目录 ${directory}）`,
     });
-    throw new Error(msg);
+    throw new Error(oneLine(msg));
   }
   await log(ctx, {
     kind: "system", serverId: server.id, status: "ok",
@@ -997,9 +1088,9 @@ async function ensureWorkDirectory(
   const fail = async (message: string): Promise<never> => {
     await log(ctx, {
       kind: "system", groupId: opts.groupId ?? null, serverId: server.id, status: "error",
-      message: `工作目录检查/创建失败（服务器「${server.name}」，目录 ${directory}）：${message}`.slice(0, 500),
+      message: `工作目录检查/创建失败（服务器「${server.name}」，目录 ${directory}）：${oneLine(message)}`.slice(0, 500),
     });
-    throw new Error(message);
+    throw new Error(oneLine(message));
   };
   let exists: boolean;
   try {
@@ -1032,18 +1123,12 @@ async function ensureWorkDirectory(
     return fail(
       `在服务器「${server.name}」上创建工作目录 ${directory} 失败` +
       `（mkdir 状态 ${mkdirResult.status}${mkdirResult.exit != null ? `，退出码 ${mkdirResult.exit}` : ""}）` +
-      `${mkdirResult.output ? `：${mkdirResult.output.slice(0, 300)}` : ""}。常见原因是上级目录权限不足或路径下已有同名文件；换一个可写路径，或登录服务器手动 mkdir -p 后再保存。`,
+      `${mkdirResult.output ? `：${oneLine(mkdirResult.output, 300)}` : ""}。常见原因是上级目录权限不足或路径下已有同名文件；换一个可写路径，或登录服务器手动 mkdir -p 后再保存。`,
     );
   }
-  // 复查确认（location 接口在旧版本上若不可用，再用 agent 接口兜底确认）
+  // 复查确认（shell test -d，不用 location/agent 接口的解析缓存）
   let confirmed = false;
-  try {
-    confirmed = await directoryExists(server, directory);
-    if (!confirmed) {
-      await ocFetch(server, `/api/agent${locationQuery(directory)}`, { timeoutMs: 15000 });
-      confirmed = true;
-    }
-  } catch { confirmed = false; }
+  try { confirmed = await directoryExists(server, directory); } catch { confirmed = false; }
   if (!confirmed) {
     return fail(`已在服务器「${server.name}」上执行 mkdir -p ${directory} 且命令成功，但复查时仍未能确认目录存在。请登录服务器确认该目录，或检查 OpenCode 版本后重试。`);
   }
@@ -1918,7 +2003,7 @@ async function interruptSession(ctx: Ctx, task: TaskRow): Promise<boolean> {
 
 
 // ---------- 经理唤醒发件箱 + 卡死自愈 ----------
-// 背景（2026-12-30 某项目群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
+// 背景（2026-12-30 项目群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
 // 标记吞掉，经理回合又恰好结束，queued 的评审汇总任务便永远没人推进，
 // presence 还停在「等待评审」数小时。现在完成事件与经理在场彻底解耦：
 // 唤醒先落发件箱（dedupe_key 唯一，同一轮交付只唤醒一次，新一轮交付
@@ -2550,7 +2635,7 @@ export const Actions = {
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           if (!old || old.defaultDirectory !== defaultDirectory) {
-            throw new Error(`默认工作目录未能确认/创建，服务器未保存：${msg}`);
+            throw new Error(oneLine(`默认工作目录未能确认/创建，服务器未保存：${msg}`));
           }
           warning = [warning, `服务器已保存，但默认工作目录 ${defaultDirectory} 未能确认：${msg}`]
             .filter(Boolean).join(" ");
@@ -2906,7 +2991,7 @@ export const Actions = {
           .filter((r): r is PromiseRejectedResult => r.status === "rejected")
           .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
         if (failures.length) {
-          throw new Error(`${verb}失败，群未${args.id ? "保存" : "创建"}：${failures.join("；")}`);
+          throw new Error(oneLine(`${verb}失败，群未${args.id ? "保存" : "创建"}：${failures.join("；")}`));
         }
         return results
           .filter((r): r is PromiseFulfilledResult<{ srv: ServerRow; directory: string }> =>
@@ -2945,7 +3030,7 @@ export const Actions = {
           }
         }
         if (stateProblems.length) {
-          throw new Error(`克隆失败，群未创建：${stateProblems.join("；")}`);
+          throw new Error(oneLine(`克隆失败，群未创建：${stateProblems.join("；")}`));
         }
         // 先把 workspace（目标上级目录）建好，没有就自动 mkdir -p 创建
         const mkdirResults = await Promise.allSettled(plans.map(async (plan) => {
@@ -2957,7 +3042,7 @@ export const Actions = {
             throw new Error(
               `在服务器「${plan.srv.name}」上创建目录 ${parent} 失败` +
               `（状态 ${result.status}，退出码 ${result.exit ?? "未知"}）` +
-              `${result.output ? `：${result.output.slice(0, 200)}` : ""}。`);
+              `${result.output ? `：${oneLine(result.output, 200)}` : ""}。`);
           }
           return plan;
         }));
@@ -2965,7 +3050,7 @@ export const Actions = {
           .filter((r): r is PromiseRejectedResult => r.status === "rejected")
           .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
         if (mkdirFailures.length) {
-          throw new Error(`克隆失败，群未创建：${mkdirFailures.join("；")}`);
+          throw new Error(oneLine(`克隆失败，群未创建：${mkdirFailures.join("；")}`));
         }
         const cloneResults = await Promise.allSettled(
           plans.map(async (plan) => {
@@ -2981,12 +3066,12 @@ export const Actions = {
           .filter((r): r is PromiseRejectedResult => r.status === "rejected")
           .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
         if (failures.length) {
-          throw new Error(
+          throw new Error(oneLine(
             `克隆失败，群未创建：${failures.join("；")}` +
             (succeeded.length
               ? `已在${succeeded.map((x) => `服务器「${x.srv.name}」的 ${x.directory}`).join("、")}克隆成功并保留，重试前请换目标目录或先处理那份代码。`
               : "改好地址/分支/权限后可直接重试。"),
-          );
+          ));
         }
         // 群里存展开后的绝对路径（多台家目录不同时以第一台为准，消息里逐台列明）
         workDirectory = plans[0]!.directory;
@@ -3020,7 +3105,7 @@ export const Actions = {
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
               if (!oldGroup || oldGroup.workDirectory !== plan.directory) {
-                throw new Error(`工作目录未能确认/创建，群设置未保存：${msg}`);
+                throw new Error(oneLine(`工作目录未能确认/创建，群设置未保存：${msg}`));
               }
               directoryMessage = `群设置已保存，但工作目录 ${plan.directory} 未能确认：${msg}`;
             }
@@ -3182,10 +3267,10 @@ export const Actions = {
           .filter((r): r is PromiseRejectedResult => r.status === "rejected")
           .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
         if (failures.length) {
-          throw new Error(
+          throw new Error(oneLine(
             `项目目录删除失败，群未删除：${failures.join("；")}` +
             "处理好后重试，或取消勾选「同时删除项目目录」只删群。",
-          );
+          ));
         }
         directoryDeleted = true;
       }
@@ -3692,7 +3777,7 @@ export const Actions = {
       if (card.decision) {
         return { ok: true, message: "这个权限请求已经处理过了。" };
       }
-      const label = await replyPermissionCore(ctx, msg, card, args.decision, "用户", "");
+      const label = await replyPermissionCore(ctx, msg, card, args.decision, "owner", "");
       return { ok: true, message: `${label}，${card.roleName} 会继续执行。` };
     },
   }),

@@ -368,8 +368,8 @@ export function ChatPage({ roles, go }: { roles: Role[]; go: (page: string) => v
                         <Pin size={11} aria-hidden fill="currentColor" />置顶
                       </span>
                     )}
-                    {g.isExample && <span className="rounded bg-[var(--surface-2)] px-1.5 text-xs text-[var(--dim)]">示例</span>}
-                    {g.autoAccept && <span className="shrink-0 rounded bg-[var(--ok)]/15 px-1.5 text-xs font-medium text-[var(--ok)]">自动验收</span>}
+                    {g.isExample && <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--surface-2)] px-1.5 text-xs leading-none text-[var(--dim)]">示例</span>}
+                    {g.autoAccept && <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--ok)]/15 px-1.5 text-xs leading-none font-medium text-[var(--ok)]">自动验收</span>}
                     {g.activeTasks > 0 && <Badge text={`${g.activeTasks} 在办`} status="running" />}
                   </span>
                   <span className="mt-1 hidden text-xs text-[var(--dim)] lg:line-clamp-2">
@@ -1000,16 +1000,16 @@ function GroupChat({
           详情进群设置看；桌面端保持原来的完整信息。 */}
       <div className="shrink-0 border-b border-[var(--border)] px-3 py-2 lg:px-4 lg:py-3">
         <div className="flex items-center gap-1.5 lg:flex-wrap lg:gap-2">
-          <h2 className="min-w-0 truncate text-[15px] font-semibold lg:text-base">{data.group.name}</h2>
-          {data.group.isExample && <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 text-xs text-[var(--dim)]">示例群</span>}
+          <h2 className="min-w-0 truncate text-[15px] leading-tight font-semibold lg:text-base">{data.group.name}</h2>
+          {data.group.isExample && <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--surface-2)] px-1.5 text-xs leading-none text-[var(--dim)]">示例群</span>}
           {data.group.autoAccept && (
-            <span className="shrink-0 rounded bg-[var(--ok)]/15 px-1.5 py-0.5 text-[11px] font-medium text-[var(--ok)]"
+            <span className="inline-flex h-5 shrink-0 items-center self-center rounded bg-[var(--ok)]/15 px-1.5 text-[11px] leading-none font-medium text-[var(--ok)]"
               title="本群已开启自动验收（全自动）：经理评审通过直接完成，OpenCode 权限也由经理决策并留记录">
               自动验收
             </span>
           )}
           {manager && (
-            <span className="shrink-0">
+            <span className="inline-flex shrink-0 items-center self-center">
               <Badge text={`经理 ${PRESENCE_LABEL[manager.presenceStatus] ?? ""}`} status={manager.presenceStatus} />
             </span>
           )}

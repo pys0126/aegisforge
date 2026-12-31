@@ -58,10 +58,48 @@ export function isOutcomeUnknown(error: unknown): boolean {
   return /could not confirm|timed out|timeout|abort/i.test(msg);
 }
 
+const GENERIC_ENGLISH = /^(something went wrong|the app is busy|your session has been refreshed|space is no longer available)/i;
+
+/**
+ * 从 SDK 错误的 detail 里找回服务端 action 抛出的原文。
+ * SDK 只透传单行、≤500 字的自有错误，其余一律换成英文通用提示
+ * （"Something went wrong. Please try again."）——2026-12-31 真机删群
+ * 删目录失败时，服务端具体的中文原因就这样被吞了。detail 里保留着
+ * 响应体原文（action 名 + 状态码 + JSON），从中提取中文原因透传到吐司。
+ */
+function serverMessageFromDetail(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const detail = (error as { detail?: unknown }).detail;
+  if (typeof detail !== "string" || !detail) return "";
+  let text = "";
+  const jsonStart = detail.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const body = JSON.parse(detail.slice(jsonStart)) as { error?: unknown; message?: unknown };
+      const raw = typeof body.error === "string" ? body.error
+        : body.error && typeof body.error === "object"
+          ? (body.error as { message?: unknown }).message
+          : body.message;
+      if (typeof raw === "string") text = raw;
+    } catch { /* 不是 JSON 就走下面的原文兜底 */ }
+  }
+  if (!text) text = detail;
+  text = text.replace(/^Error:\s*/, "").split("\n")[0]?.trim() ?? "";
+  // 只透传带中文的服务端原因；英文崩溃信息（TypeError 等）不往界面上贴
+  if (!/[\u4e00-\u9fff]/.test(text)) return "";
+  return text.length > 600 ? `${text.slice(0, 599)}…` : text;
+}
+
 /** 把错误翻成用户能看懂的话；未知结果类错误给出明确的下一步。 */
 export function friendlyError(error: unknown): string {
   if (isOutcomeUnknown(error)) {
     return "请求超时或连接中断，暂时无法确认结果。内容还保留着，请重试一次。";
   }
-  return error instanceof Error && error.message ? error.message : "操作失败，请重试。";
+  const message = error instanceof Error ? error.message : "";
+  if (message && /[\u4e00-\u9fff]/.test(message)) return message;
+  // message 被 SDK 换成英文通用提示时，从 detail 找回服务端中文原文
+  const serverMessage = serverMessageFromDetail(error);
+  if (serverMessage) return serverMessage;
+  if (message && !GENERIC_ENGLISH.test(message)) return message;
+  return "操作失败，请重试。";
 }
