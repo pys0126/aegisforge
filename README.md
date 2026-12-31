@@ -1,6 +1,6 @@
 # AegisForge
 
-**AI 研发协作中枢 · An AI R&D Command Center where a manager agent dispatches OpenCode-backed roles to actually write code and run commands.**
+**AI 团队协作中枢 · An AI team command center where a manager agent dispatches OpenCode-backed roles to actually get work done — building software, running content/media workflows, anything an agent can do.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![React 19](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev)
@@ -15,7 +15,7 @@
 
 ## 中文
 
-AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（空间应用）：你在项目群聊里发布需求，**研发经理**（Muse 本人，后台 Agent）负责理解、拆任务、派活、评审和汇总；群里的**角色**（前端工程师、测试工程师……）各自绑定一台 [OpenCode](https://opencode.ai) 服务器和一个大模型，在服务器的真实工作目录里读代码、改文件、跑命令。所有人的状态实时呈现在一个 CPU 渲染的 2.5D 办公大厅里——谁在工位干活、谁在会议桌开会、谁空闲时在茶水角喝茶或在书架前看书，一眼看清。
+AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（空间应用）：你在项目群聊里发布需求，**经理**（Muse 本人，后台 Agent）负责理解、拆任务、派活、评审和汇总；群里的**角色**（前端工程师、测试工程师、文案、剪辑……）各自绑定一台 [OpenCode](https://opencode.ai) 服务器和一个大模型，在服务器的真实工作目录里真正干活——写代码、做软件、跑自媒体流程，Agent 能做的事情都能派。所有人的状态实时呈现在一个 CPU 渲染的 2.5D 办公大厅里——谁在工位干活、谁在会议桌开会、谁空闲时在茶水角喝茶或在书架前看书，一眼看清。
 
 它不是聊天机器人套壳：任务有完整状态机，派活有幂等与抢占防重复，经理唤醒有发件箱防卡死，OpenCode 的权限请求会变成群里的审批卡，开启「自动验收」的群甚至可以全自动运转——经理评审通过直接完成，权限也由经理按红线策略决策，你事后查记录即可。
 
@@ -302,7 +302,7 @@ bun run build      # 构建服务端 actions 与客户端 bundle
 
 ## English
 
-AegisForge is a TypeScript Space for [Muse](https://muse.ai): you post a requirement in a project group chat, the **R&D manager** (Muse itself, running as a background agent) breaks it down, dispatches work, reviews deliveries and reports back, while **roles** (frontend engineer, QA engineer, …) — each bound to an [OpenCode](https://opencode.ai) server and an LLM — actually read code, edit files and run commands in a real working directory on your server. Everyone's live status is rendered in a CPU-drawn 2.5D hall (no WebGL): who is at their desk, who is in a meeting, who is having tea.
+AegisForge is a TypeScript Space for [Muse](https://muse.ai): you post a requirement in a project group chat, the **manager** (Muse itself, running as a background agent) breaks it down, dispatches work, reviews deliveries and reports back, while **roles** (frontend engineer, QA engineer, copywriter, editor, …) — each bound to an [OpenCode](https://opencode.ai) server and an LLM — actually get work done in a real working directory on your server: building software, running content/media workflows, anything an agent can do. Everyone's live status is rendered in a CPU-drawn 2.5D hall (no WebGL): who is at their desk, who is in a meeting, who is having tea.
 
 It is not a chatbot wrapper. Tasks run on a full state machine; dispatch is idempotent with claim-based de-duplication so the same task never starts twice; manager wake-ups go through a durable outbox with self-healing so nothing silently stalls overnight; OpenCode permission requests become approval cards in the group chat; and a group with **auto-accept** enabled runs fully autonomously — the manager reviews and completes work and decides permission requests under a server-side red-line policy (destructive commands, secret access, privilege escalation, out-of-directory deletion and data exfiltration are always denied), with every decision logged for later audit.
 
