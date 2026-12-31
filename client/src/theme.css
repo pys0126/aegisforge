@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+}
+
+:root {
+  /* 正文区与侧边栏同一深墨蓝色系：背景比侧边栏略浅一档，卡片再浅一档。
+     侧边栏令牌保持原样；正文恒为暗色，不随系统切回暖白。 */
+  color-scheme: dark;
+  --bg: #1b2632;
+  --surface: #212e3b;
+  --surface-2: #283747;
+  --text: #e6edf3;
+  --dim: #9db0c1;
+  --border: #324354;
+  --accent: #6cb6e8;
+  --accent-soft: #22384a;
+  --on-accent: #0c1a26;
+  --sidebar: #16202b;
+  --sidebar-2: #1d2a38;
+  --sidebar-text: #c9d4df;
+  --sidebar-dim: #7e90a3;
+  --ok: #4cc38a;
+  --warn: #e3b34e;
+  --bad: #f08a7a;
+  --on-bad: #2a0f0c;
+  --radius: 10px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* 暗色模式下只有侧边栏按原样再深一档，正文色阶不变，避免两边色相打架。 */
+    --sidebar: #10161e;
+    --sidebar-2: #18222e;
+  }
+}
+
+@layer base {
+  body {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .tnum { font-variant-numeric: tabular-nums; }
+  ::selection { background: var(--accent-soft); color: var(--text); }
+}

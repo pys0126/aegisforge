@@ -1,0 +1,11 @@
+# Bun install settings for this Muse Space.
+# linker=hoisted keeps a flat node_modules the Space runtime expects;
+# auto=disable prevents implicit installs at runtime.
+[install]
+linker = "hoisted"
+auto = "disable"
+saveTextLockfile = true
+
+[install.cache]
+dir = ".bun-cache"
+disable = false

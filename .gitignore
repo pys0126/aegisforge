@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.bun-cache/
+
+# Build output
+client/dist/
+server/dist/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+*.tsbuildinfo
+*.tsbuildinfo.*
+
+# Runtime data — never commit user data or secrets
+app.db
+app.db-shm
+app.db-wal
+*.db
+*.db-shm
+*.db-wal
+blobs/
+.env
+.env.*
+
+# Local tooling / audit artifacts
+.harness/
+audits/
+.xmds-icon
+*.log
+.DS_Store

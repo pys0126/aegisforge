@@ -1,0 +1,8 @@
+{
+  "description": "AegisForge — AI 研发协作中枢（研发中心）：CPU 2.5D 研发大厅实时显示角色动态，可配置 OpenCode 服务器并给角色绑定模型，可新建项目群聊并发布需求，由研发经理调度群内角色在 OpenCode 里真正改代码、跑命令完成项目研发。",
+  "entry": "client/dist/index.html",
+  "name": "AegisForge",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "aegisforge"
+}
