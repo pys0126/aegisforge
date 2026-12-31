@@ -11,7 +11,8 @@ import { toast } from "./toast";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
-  AVATAR_LABEL, Avatar, Badge, Field, Modal, PRESENCE_LABEL, TASK_LABEL, btnGhost, btnPrimary, fmtTime, inputCls,
+  AVATAR_LABEL, Avatar, Badge, Field, Modal, TASK_LABEL, btnGhost, btnPrimary,
+  effectivePresence, fmtTime, inputCls, presenceLabel,
   type OcServer, type Role, type Task
 } from "./ui";
 
@@ -523,7 +524,7 @@ export function RolesPage({ go }: { go: (page: string) => void }) {
                   {r.title || "未设职位"} · 大厅形象 {AVATAR_LABEL[r.avatarKind] ?? r.avatarKind}
                 </p>
               </div>
-              <Badge text={PRESENCE_LABEL[r.presenceStatus] ?? r.presenceStatus} status={r.presenceStatus} />
+              <Badge text={presenceLabel(r)} status={effectivePresence(r)} />
             </div>
             <dl className="mt-3 space-y-1 text-xs text-[var(--dim)]">
               <div>

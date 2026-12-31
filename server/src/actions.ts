@@ -72,6 +72,12 @@ const roleOut = z.object({
   systemPrompt: z.string(), skills: z.string(), enabled: z.boolean(), isManager: z.boolean(),
   presenceStatus: z.enum(PRESENCE), presenceNote: z.string(), currentTaskId: z.number().nullable(),
   currentTaskTitle: z.string().nullable(),
+  // 开会参会标记（大厅表现层）：经理思考/开会分派时，该群待命成员
+  // 全员去会议区围桌就座；正在执行/解析/评审/出错的成员不拉走。
+  // meetingSeatIndex 是成员在群内的固定座位序（经理 0 号主位），
+  // 有人离席干活其余人不换座；-1 表示不参会。
+  inMeeting: z.boolean(), meetingGroupName: z.string().nullable(),
+  meetingSeatIndex: z.number(),
   // 状态最后更新时间：大厅据此判断持续待命时长（久待命轮换喝茶），纯表现层用
   presenceUpdatedAt: z.string(),
 });
@@ -219,6 +225,25 @@ async function getSetting(ctx: Ctx, key: string, fallback: string): Promise<stri
   return row?.value ?? fallback;
 }
 
+// 经理当前正在处理哪个群（大厅开会判定用）：唤醒经理、经理读群上下文/
+// 发言/拆任务/派活/评审时写入，agentFinish 收尾时清除。经理思考/开会
+// 分派状态下，该群成员全员去会议区；只有一个经理，多群同时有动静时
+// 以这个当前群为准，不重复拉扯其他群成员。
+const MANAGER_ACTIVE_GROUP_KEY = "manager_active_group_id";
+async function setManagerActiveGroup(ctx: Ctx, groupId: number | null) {
+  const db = dbOf(ctx);
+  const value = groupId == null ? "" : String(groupId);
+  const [old] = await db.select().from(schema.settings)
+    .where(eq(schema.settings.key, MANAGER_ACTIVE_GROUP_KEY));
+  if (old?.value === value) return;
+  if (old) {
+    await db.update(schema.settings).set({ value })
+      .where(eq(schema.settings.key, MANAGER_ACTIVE_GROUP_KEY));
+  } else {
+    await db.insert(schema.settings).values({ key: MANAGER_ACTIVE_GROUP_KEY, value });
+  }
+}
+
 async function setPresence(
   ctx: Ctx, roleId: number,
   status: (typeof PRESENCE)[number], note: string, taskId: number | null = null,
@@ -247,12 +272,80 @@ async function roleRows(ctx: Ctx) {
   const tasks = await db.select().from(schema.tasks);
   const anyActive = tasks.some((t) =>
     ["running", "queued", "parsing", "pending_analysis", "rework"].includes(t.status));
+  // 防假忙碌：状态超过 20 分钟没更新且没有在办任务，按空闲展示
+  const effectiveStatus = (r: (typeof roles)[number]) =>
+    r.presenceStatus !== "idle" && !anyActive &&
+      Date.now() - r.updatedAt.getTime() > 20 * 60 * 1000
+      ? ("idle" as const) : r.presenceStatus;
+
+  // 开会判定：经理处于思考/开会分派（拆任务、调度）即视为正在开会，
+  // 该群全部待命成员（含经理、刚完成在休息的）去会议区围桌就座；
+  // 正在执行/解析/等评审/等审批/出错的成员不强行拉走，非该群成员
+  // 留在原状态。会议群的确定顺序：经理当前任务所属群 → 经理当前
+  // 处理群（唤醒/读上下文/拆任务时落库）→ 最近一次经理唤醒/日志
+  // 的群 → 最近有在办任务的群（后三档兼容旧数据与状态直设）。
+  const manager = roles.find((r) => r.isManager);
+  const attendeeSeat = new Map<number, number>();
+  let meetingGroupName: string | null = null;
+  if (manager && ["thinking", "meeting"].includes(effectiveStatus(manager))) {
+    const groups = await db.select().from(schema.groups);
+    const groupExists = (gid: number | null | undefined) =>
+      gid != null && groups.some((g) => g.id === gid) ? gid : null;
+    let groupId = groupExists(tasks.find((t) => t.id === manager.currentTaskId)?.groupId);
+    if (groupId == null) {
+      const saved = Number(await getSetting(ctx, MANAGER_ACTIVE_GROUP_KEY, ""));
+      groupId = groupExists(Number.isFinite(saved) && saved > 0 ? saved : null);
+    }
+    if (groupId == null) {
+      const wakes = await db.select().from(schema.managerWakes)
+        .orderBy(desc(schema.managerWakes.id)).limit(10);
+      const wake = wakes.find((w) => w.status === "spawned") ?? wakes[0];
+      groupId = groupExists(wake?.groupId);
+    }
+    if (groupId == null) {
+      const logs = await db.select().from(schema.runLogs)
+        .where(eq(schema.runLogs.kind, "manager"))
+        .orderBy(desc(schema.runLogs.id)).limit(5);
+      groupId = groupExists(logs.find((l) => l.groupId != null)?.groupId);
+    }
+    if (groupId == null) {
+      const active = tasks
+        .filter((t) => ["pending_analysis", "decomposed", "queued", "parsing",
+          "running", "rework", "review"].includes(t.status))
+        .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+      groupId = groupExists(active[0]?.groupId);
+    }
+    if (groupId != null) {
+      meetingGroupName = groups.find((g) => g.id === groupId)?.name ?? null;
+      const memberRows = await db.select().from(schema.groupMembers)
+        .where(eq(schema.groupMembers.groupId, groupId));
+      const memberIds = new Set(memberRows.map((m) => m.roleId));
+      memberIds.add(manager.id);
+      // 座位序按群内启用成员固定排（经理 0 号主位，其余按 id）：
+      // 有人离席干活、有人中途加入，其余人的座位都不变。
+      const seated = roles
+        .filter((r) => r.enabled && memberIds.has(r.id))
+        .sort((a, b) => Number(b.isManager) - Number(a.isManager) || a.id - b.id);
+      seated.forEach((r, i) => {
+        if (["idle", "done", "thinking", "meeting"].includes(effectiveStatus(r))) {
+          attendeeSeat.set(r.id, i);
+        }
+      });
+    }
+    if (!attendeeSeat.has(manager.id)) attendeeSeat.set(manager.id, 0);
+  } else {
+    // 经理没开会时，个别角色自身处于思考/开会状态仍去会议区（旧行为）
+    roles
+      .filter((r) => r.enabled && ["thinking", "meeting"].includes(effectiveStatus(r)))
+      .sort((a, b) => Number(b.isManager) - Number(a.isManager) || a.id - b.id)
+      .forEach((r, i) => attendeeSeat.set(r.id, i));
+  }
+
   return roles.map((r) => {
     const srv = servers.find((x) => x.id === r.serverId);
     const t = tasks.find((x) => x.id === r.currentTaskId);
-    // 防假忙碌：状态超过 20 分钟没更新且没有在办任务，按空闲展示
-    const stale = r.presenceStatus !== "idle" && !anyActive &&
-      Date.now() - r.updatedAt.getTime() > 20 * 60 * 1000;
+    const stale = effectiveStatus(r) !== r.presenceStatus;
+    const seat = attendeeSeat.get(r.id);
     return {
       id: r.id, name: r.name, title: r.title, color: r.color, avatarKind: avatarKindOf(r),
       serverId: r.serverId, serverName: srv?.name ?? null,
@@ -260,9 +353,12 @@ async function roleRows(ctx: Ctx) {
       modelVariant: r.modelVariant, modelLabel: modelLabelOf(r),
       bound: !r.isManager && r.serverId != null,
       systemPrompt: r.systemPrompt, skills: r.skills, enabled: r.enabled, isManager: r.isManager,
-      presenceStatus: stale ? ("idle" as const) : r.presenceStatus,
+      presenceStatus: effectiveStatus(r),
       presenceNote: stale ? "在工位待命" : r.presenceNote,
       currentTaskId: r.currentTaskId, currentTaskTitle: t?.title ?? null,
+      inMeeting: seat != null,
+      meetingGroupName: seat != null ? meetingGroupName : null,
+      meetingSeatIndex: seat ?? -1,
       presenceUpdatedAt: r.updatedAt.toISOString(),
     };
   });
@@ -318,6 +414,7 @@ async function analyzeAttachmentCore(
   if (!att) throw new Error("附件不存在。");
   const manager = await managerRole(ctx);
   await db.update(schema.attachments).set({ featureStatus: "parsing" }).where(eq(schema.attachments.id, att.id));
+  await setManagerActiveGroup(ctx, att.groupId);
   if (manager) await setPresence(ctx, manager.id, "parsing", `解析资料：${att.filename}`);
 
   const finish = async (status: "done" | "partial" | "failed", summary: string, json: unknown) => {
@@ -1215,6 +1312,8 @@ async function dispatchRoleTask(
   if (initial.status === "stopped" || initial.status === "done") {
     return { ok: false, status: initial.status, message: `任务已${initial.status === "done" ? "完成" : "停止"}，不重复执行。` };
   }
+  // 派活即经理在调度这个群：记为当前群，开会判定以此为准
+  await setManagerActiveGroup(ctx, initial.groupId);
 
   // 原子抢占派活权：状态不在执行中/已结束、且没有未过期抢占标记时才抢得到。
   // 抢占覆盖「查目录→建会话→发 prompt」全程，并发重复调用只有一个能进去。
@@ -2003,7 +2102,7 @@ async function interruptSession(ctx: Ctx, task: TaskRow): Promise<boolean> {
 
 
 // ---------- 经理唤醒发件箱 + 卡死自愈 ----------
-// 背景（2026-12-30 项目群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
+// 背景（2026-12-30 学习群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
 // 标记吞掉，经理回合又恰好结束，queued 的评审汇总任务便永远没人推进，
 // presence 还停在「等待评审」数小时。现在完成事件与经理在场彻底解耦：
 // 唤醒先落发件箱（dedupe_key 唯一，同一轮交付只唤醒一次，新一轮交付
@@ -2423,7 +2522,7 @@ async function spawnManager(
     "",
     "请用 artifact.invoke_action 工具调用本空间（slug 填 yan-fa-zhong-xin）的动作来工作，不要只在聊天里回复。可用动作：",
     "- agentGetContext {groupId}：读群目标、群工作目录、成员角色（含服务器/模型绑定与专长）、最近消息、附件特征包、现有任务。先调用它。",
-    "- agentSetPresence {status, note, taskId?}：更新你在大厅的状态（thinking/parsing/meeting/reviewing/waiting_approval/working/idle/error）。开始工作先设 thinking，结束设 idle。",
+    "- agentSetPresence {status, note, taskId?}：更新你在大厅的状态（thinking/parsing/meeting/reviewing/waiting_approval/working/idle/error）。开始工作先设 thinking，结束设 idle。thinking/meeting 期间本群待命成员会自动到会议区围桌开会（正在执行的成员留在工位），离开这两个状态会议结束、全员回位。",
     "- analyzeAttachment {attachmentId}：附件特征未解析时调用（图片/视频帧由服务端解析）。",
     "- agentPostMessage {groupId, content}：以经理身份在群里发言（先发一句接单与拆解思路）。",
     "- agentCreateTasks {groupId, tasks:[{title, description, assigneeRoleId, priority, idempotencyKey}]}：拆子任务并指派给群内角色；idempotencyKey 用 groupId+需求要点+子任务名拼唯一串，防重复派活。指派给自己的任务 assigneeRoleId 填你的角色 id。任务说明里写清验收标准，角色在 OpenCode 里按它交付。",
@@ -2458,8 +2557,12 @@ async function spawnManager(
   const res = await ctx.agent.spawnTask(prompt, {
     dedupeKey: dedupeKey ?? `rd-manager-${groupId}-${messageId}`,
   });
-  // 唤醒成功才把经理状态设为思考中；失败不留假忙碌状态，发件箱会重试
-  if (res.ok && manager) await setPresence(ctx, manager.id, "thinking", "收到新需求，正在分析");
+  // 唤醒成功才把经理状态设为思考中；失败不留假忙碌状态，发件箱会重试。
+  // 同时记下经理当前群：思考/开会分派期间该群成员全员去会议区。
+  if (res.ok && manager) {
+    await setManagerActiveGroup(ctx, groupId);
+    await setPresence(ctx, manager.id, "thinking", "收到新需求，正在分析");
+  }
   await log(ctx, {
     kind: "manager", groupId, roleId: manager?.id ?? null,
     status: res.ok ? "spawned" : "spawn_failed",
@@ -2512,7 +2615,8 @@ export const Actions = {
         stats: {
           activeTasks: tasks.filter((t) => ["running", "queued", "parsing", "pending_analysis", "decomposed", "rework"].includes(t.status)).length,
           reviewTasks: tasks.filter((t) => t.status === "review" || t.status === "acceptance").length,
-          idleRoles: roles.filter((r) => r.enabled && r.presenceStatus === "idle").length,
+          // 开会中的待命成员不算空闲（人在会议区，不在工位刷手机）
+          idleRoles: roles.filter((r) => r.enabled && r.presenceStatus === "idle" && !r.inMeeting).length,
           todayTokens: todayLogs.reduce((s, l) => s + (l.totalTokens ?? 0), 0),
           groupCount: groups.length,
           serverCount: servers.length,
@@ -3907,6 +4011,8 @@ export const Actions = {
       const db = dbOf(ctx);
       const [group] = await db.select().from(schema.groups).where(eq(schema.groups.id, args.groupId));
       if (!group) throw new Error("群不存在。");
+      // 经理在读这个群的上下文：记为当前群，大厅开会全员到场以此为准
+      await setManagerActiveGroup(ctx, args.groupId);
       const memberRows = await db.select().from(schema.groupMembers)
         .where(eq(schema.groupMembers.groupId, args.groupId));
       const roles = await roleRows(ctx);
@@ -3954,6 +4060,7 @@ export const Actions = {
     response: z.object({ messageId: z.number() }),
     async handler(ctx, args) {
       const manager = await managerRole(ctx);
+      await setManagerActiveGroup(ctx, args.groupId);
       const [msg] = await dbOf(ctx).insert(schema.messages).values({
         groupId: args.groupId, senderType: "manager", roleId: manager?.id ?? null,
         senderName: manager?.name ?? "Aegis", kind: "text", content: args.content,
@@ -3997,6 +4104,7 @@ export const Actions = {
         if (row) created.push({ id: row.id, title: row.title, deduped: false });
       }
       const manager = await managerRole(ctx);
+      await setManagerActiveGroup(ctx, args.groupId);
       if (manager) await setPresence(ctx, manager.id, "meeting", `已拆解 ${created.length} 个子任务`);
       await log(ctx, {
         kind: "task_step", groupId: args.groupId, roleId: manager?.id ?? null, status: "decomposed",
@@ -4067,6 +4175,7 @@ export const Actions = {
       const db = dbOf(ctx);
       const [task] = await db.select().from(schema.tasks).where(eq(schema.tasks.id, args.taskId));
       if (!task) throw new Error("任务不存在。");
+      await setManagerActiveGroup(ctx, task.groupId);
       const [group] = await db.select().from(schema.groups)
         .where(eq(schema.groups.id, task.groupId));
       const autoAccept = group?.autoAccept ?? false;
@@ -4170,6 +4279,11 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const manager = await managerRole(ctx);
+      if (args.taskId != null) {
+        const [task] = await dbOf(ctx).select().from(schema.tasks)
+          .where(eq(schema.tasks.id, args.taskId));
+        if (task) await setManagerActiveGroup(ctx, task.groupId);
+      }
       if (manager) await setPresence(ctx, manager.id, args.status, args.note, args.taskId);
       invalidateLive(ctx);
       return { ok: true };
@@ -4214,6 +4328,8 @@ export const Actions = {
         content: `【交付汇总】\n\n${args.summary}`,
       });
       if (manager) await setPresence(ctx, manager.id, "idle", "在工位待命");
+      // 一轮处理收尾：清掉当前群，会议结束全员按各自状态回位
+      await setManagerActiveGroup(ctx, null);
       await log(ctx, {
         kind: "manager", groupId: args.groupId, roleId: manager?.id ?? null, status: "done",
         message: "经理完成一轮需求处理并发布交付汇总",

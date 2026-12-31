@@ -26,6 +26,40 @@ export const MEETING_SLOTS: Slot[] = [
   { x: 9.4, z: -6.98, facing: 0 },
   { x: 10.55, z: -5.3, facing: -Math.PI / 2 },
 ];
+export const MEETING_CENTER = { x: 7.8, z: -5.3 };
+// 座位序 → 实际座位：0 号经理西端主位，其余先南北两侧中段交错
+// 围桌均匀分布（人少也围成一圈，不挤同一侧），内圈 8 座坐满后
+// 外圈加座（南侧一排、东西两端外侧、西侧外排、南侧再外一排），
+// 全部面朝会议桌、间距 >=1.3，零穿模。座位序由服务端按群成员
+// 固定分配（meetingSeatIndex），有人离席干活其余人不换座。
+const MEETING_SEAT_ORDER = [0, 2, 5, 1, 4, 3, 6, 7];
+const MEETING_EXTRA_SEATS: { x: number; z: number }[] = [
+  { x: 6.85, z: -2.0 }, { x: 5.35, z: -2.0 }, { x: 8.35, z: -2.0 }, { x: 9.85, z: -2.0 },
+  { x: 10.7, z: -3.9 }, { x: 10.7, z: -6.7 },
+  { x: 3.85, z: -4.15 }, { x: 3.85, z: -6.45 },
+  { x: 6.85, z: -0.55 }, { x: 5.35, z: -0.55 }, { x: 8.35, z: -0.55 },
+  { x: 2.45, z: -4.15 }, { x: 2.45, z: -6.45 },
+  { x: 6.85, z: 0.95 }, { x: 5.35, z: 0.95 }, { x: 8.35, z: 0.95 },
+];
+export function meetingSeatSlot(seatIndex: number): Slot {
+  const i = Math.max(0, seatIndex);
+  if (i < MEETING_SEAT_ORDER.length) return MEETING_SLOTS[MEETING_SEAT_ORDER[i]!]!;
+  const extra = MEETING_EXTRA_SEATS[i - MEETING_SEAT_ORDER.length] ??
+    // 极端人数兜底：南侧继续成排加座，间距不变、绝不共用座位
+    { x: 5.35 + ((i - 24) % 3) * 1.5, z: 2.45 + Math.floor((i - 24) / 3) * 1.5 };
+  return {
+    ...extra,
+    facing: Math.atan2(MEETING_CENTER.x - extra.x, MEETING_CENTER.z - extra.z),
+  };
+}
+// 需要画椅子/设障碍的会议座位：内圈 8 座常驻，参会座位序超出时
+// 外圈加座的椅子才出现（加座），没人坐的外圈不占地、不挡路。
+export function meetingChairSlots(roles: Role[]): Slot[] {
+  const maxSeat = roles.reduce(
+    (m, r) => (r.inMeeting ? Math.max(m, r.meetingSeatIndex) : m), -1);
+  const count = Math.max(MEETING_SLOTS.length, maxSeat + 1);
+  return Array.from({ length: count }, (_, i) => meetingSeatSlot(i));
+}
 // 资料区：单列面朝书架，间距 1.55（旧双列同 z 两人屏幕上必然重叠，已改）
 export const ARCHIVE_SLOTS: Slot[] = [0, 1, 2, 3].map((i) => ({
   x: 9.55, z: -1.1 + i * 1.55, facing: Math.PI / 2,
@@ -71,6 +105,16 @@ export function zoneKey(status: string): string {
 export function assignmentFor(
   role: Role, roles: Role[], teaRoleId: number | null,
 ): { slot: Slot; poseKind: string } {
+  // 开会全员到场：经理思考/开会分派时，服务端把该群待命成员标为
+  // inMeeting（正在执行的成员不标、留在工位），参会者按固定座位序
+  // 围会议桌就座，优先于茶水角轮换与各自待命/休息位置。经理主位
+  // 讲解手势，成员听会坐姿（双手放桌上、偶尔点头）。
+  if (role.inMeeting) {
+    return {
+      slot: meetingSeatSlot(role.meetingSeatIndex),
+      poseKind: role.isManager ? "sitMeeting" : "sitListen",
+    };
+  }
   // 久待命轮换喝茶：只有被轮换选中的待命角色去茶水角，其余照常工位刷手机
   if (teaRoleId === role.id && role.presenceStatus === "idle") {
     return { slot: TEA_SLOTS[2]!, poseKind: "sitTea" };
@@ -87,8 +131,12 @@ export function assignmentFor(
     facing: base.facing,
   });
   if (zone === "meeting") {
-    if (idx < MEETING_SLOTS.length) return { slot: MEETING_SLOTS[idx]!, poseKind: "sitMeeting" };
-    return { slot: overflow({ x: 5.6, z: -2.15, facing: Math.PI }, 1.55, 0, idx - MEETING_SLOTS.length), poseKind: "stand" };
+    // 自身处于思考/开会状态但不在参会名单里（防抖等待期经理先到、
+    // 或经理没开会时个别角色开会）：同样围桌就座，不站着排队
+    return {
+      slot: meetingSeatSlot(idx),
+      poseKind: role.isManager ? "sitMeeting" : "sitListen",
+    };
   }
   if (zone === "archive") {
     if (idx < ARCHIVE_SLOTS.length) return { slot: ARCHIVE_SLOTS[idx]!, poseKind: "standParse" };

@@ -14,6 +14,7 @@ import type { Actions } from "../../server/src/actions";
 const FIELDS = actionFields<typeof Actions>();
 import {
   Avatar, Badge, FEATURE_LABEL, Field, Modal, PRESENCE_LABEL, TASK_LABEL,
+  effectivePresence, presenceLabel,
   btnDanger, btnGhost, btnPrimary, fmtBytes, fmtTime, inputCls,
   type Attachment, type GroupData, type GroupSummary, type Message, type Role,
 } from "./ui";
@@ -1030,7 +1031,7 @@ function GroupChat({
         <div className="mt-1.5 flex items-center gap-2 text-xs text-[var(--dim)] lg:hidden">
           <span className="flex shrink-0 -space-x-1.5">
             {data.members.slice(0, 5).map((m) => (
-              <span key={m.id} className="inline-flex rounded-full ring-2 ring-[var(--bg)]" title={`${m.name} · ${PRESENCE_LABEL[m.presenceStatus] ?? m.presenceStatus}`}>
+              <span key={m.id} className="inline-flex rounded-full ring-2 ring-[var(--bg)]" title={`${m.name} · ${presenceLabel(m)}`}>
                 <Avatar name={m.name} color={m.color} size={18} />
               </span>
             ))}
@@ -1049,7 +1050,7 @@ function GroupChat({
             <span key={m.id} className="inline-flex items-center gap-1">
               <Avatar name={m.name} color={m.color} size={18} />
               {m.name}
-              <span>· {PRESENCE_LABEL[m.presenceStatus] ?? m.presenceStatus}</span>
+              <span>· {presenceLabel(m)}</span>
             </span>
           ))}
           {data.group.goal && <span className="w-full sm:w-auto">目标：{data.group.goal}</span>}
@@ -1164,7 +1165,7 @@ function GroupChat({
                       </span>
                       {m.title && <span className="block truncate text-xs text-[var(--dim)]">{m.title}</span>}
                     </span>
-                    <Badge text={PRESENCE_LABEL[m.presenceStatus] ?? m.presenceStatus} status={m.presenceStatus} />
+                    <Badge text={presenceLabel(m)} status={effectivePresence(m)} />
                   </button>
                 ))}
                 {mentionMembers.length === 0 && (

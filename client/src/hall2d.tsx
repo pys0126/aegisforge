@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { PRESENCE_LABEL, statusHex, type Role } from "./ui";
+import {
+  PRESENCE_LABEL, effectivePresence, presenceLabel, statusHex, type Role,
+} from "./ui";
 import { animalKindOf, drawAnimal } from "./character-draw";
 import {
-  FLOOR_D, FLOOR_W, MEETING_SLOTS, TEA_CENTER, TEA_STOOL_ANGLES,
-  assignmentFor, deskPos, zoneKey,
+  FLOOR_D, FLOOR_W, TEA_CENTER, TEA_STOOL_ANGLES,
+  assignmentFor, deskPos, meetingChairSlots, zoneKey, type Slot,
 } from "./hall-layout";
 import {
   SCENE_SNAPSHOT_FRESH_MS, loadHallSnapshot, saveHallScene,
@@ -54,14 +56,15 @@ function shade(hex: string, f: number): string {
 }
 
 // ---------- 寻路（网格 A* + 视线平滑） ----------
-function obstaclesFor(deskCount: number): Rect[] {
+function obstaclesFor(deskCount: number, chairSlots: Slot[]): Rect[] {
   const list: Rect[] = [];
   const add = (cx: number, cz: number, w: number, d: number) =>
     list.push({ minX: cx - w / 2, maxX: cx + w / 2, minZ: cz - d / 2, maxZ: cz + d / 2 });
   add(-8.8, -6.25, 2.4, 1.9); add(-10.95, -5.2, 0.5, 1.8); add(-10.85, -3.55, 0.55, 0.55);
   add(-9.45, -3.0, 4.1, 0.16); add(-6.0, -6.2, 0.16, 3.6);
   add(7.8, -5.3, 4.85, 2.35);
-  for (const s of MEETING_SLOTS) add(s.x, s.z, 0.62, 0.62);
+  // 会议椅（含开会人数多时外圈加座的椅子）都是障碍，行走绕开不穿椅
+  for (const s of chairSlots) add(s.x, s.z, 0.62, 0.62);
   for (let i = 0; i < 3; i++) add(10.78, -0.7 + i * 2.1, 0.55, 1.95);
   add(10.7, 5.35, 0.55, 0.55);
   add(-7.3, 6.9, 1.8, 0.9);
@@ -732,7 +735,7 @@ function drawCharacter(
   // 状态点 + 出错醒目提示（贴在头侧，不压脸）
   const dotR = s * (pose === "standError" && !reduced ? 0.085 + Math.sin(t * 6) * 0.02 : 0.07);
   const dotX = X(drawn.headRx + 0.05), dotY = Y(drawn.headCy + 0.3);
-  ellipse(g, dotX, dotY, dotR, dotR, statusHex(role.presenceStatus));
+  ellipse(g, dotX, dotY, dotR, dotR, statusHex(effectivePresence(role)));
   g.strokeStyle = "#16202b";
   g.lineWidth = Math.max(1.6, s * 0.035);
   g.beginPath();
@@ -787,7 +790,9 @@ export function HallCanvas({
   );
   const busy = roles.filter((r) =>
     ["parsing", "thinking", "working", "meeting", "reviewing", "waiting_approval"].includes(r.presenceStatus)).length;
-  const justDone = roles.some((r) => r.presenceStatus === "done");
+  const justDone = roles.some((r) => r.presenceStatus === "done" && !r.inMeeting);
+  const attendees = roles.filter((r) => r.inMeeting);
+  const meetingGroupName = attendees.find((r) => r.meetingGroupName)?.meetingGroupName;
 
   // 主循环：相机、行走、绘制、名牌定位（只挂载一次，数据走 ref 差量同步）
   useEffect(() => {
@@ -1110,7 +1115,7 @@ export function HallCanvas({
       for (let i = 0; i < deskCount; i++) {
         const d = deskPos(i);
         const role = nonManagers[i];
-        const occupied = !!role && role.id !== teaId &&
+        const occupied = !!role && role.id !== teaId && !role.inMeeting &&
           zoneKey(role.presenceStatus) === "desk" && role.presenceStatus !== "error";
         add(d.x + d.z - 1.13, () => drawChair(g, P, s, d.x, d.z - 0.78, 0));
         add(d.x + d.z, () => drawDeskUnit(g, P, s, i, occupied));
@@ -1138,8 +1143,8 @@ export function HallCanvas({
         });
       }
 
-      // 会议桌 + 椅子
-      for (const slot of MEETING_SLOTS) {
+      // 会议桌 + 椅子（内圈 8 座常驻，开会人数多时外圈加座）
+      for (const slot of meetingChairSlots(list)) {
         add(slot.x + slot.z - 0.35, () => drawChair(g, P, s, slot.x, slot.z, slot.facing, "#2c4a4a"));
       }
       add(2.5, () => {
@@ -1485,7 +1490,7 @@ export function HallCanvas({
   useEffect(() => {
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const deskCount = Math.max(6, roles.filter((r) => !r.isManager).length);
-    const obstacles = obstaclesFor(deskCount);
+    const obstacles = obstaclesFor(deskCount, meetingChairSlots(roles));
     const snapshot = loadHallSnapshot();
     const sceneFresh = snapshot != null &&
       Date.now() - snapshot.sceneSavedAt <= SCENE_SNAPSHOT_FRESH_MS;
@@ -1579,7 +1584,7 @@ export function HallCanvas({
       <canvas
         ref={canvasRef}
         role="img"
-        aria-label={`CPU 2.5D 研发大厅办公室：${roles.map((r) => `${r.name} ${PRESENCE_LABEL[r.presenceStatus] ?? r.presenceStatus}`).join("，")}`}
+        aria-label={`CPU 2.5D 研发大厅办公室：${roles.map((r) => `${r.name} ${presenceLabel(r)}`).join("，")}`}
         className="absolute inset-0 block h-full w-full cursor-grab active:cursor-grabbing"
       />
       {/* 头顶名牌：默认状态点+岗位小药丸，点选后展开详情大卡片 */}
@@ -1607,7 +1612,7 @@ export function HallCanvas({
                     <span
                       aria-hidden
                       className="inline-block h-2 w-2 shrink-0 rounded-full"
-                      style={{ background: statusHex(role.presenceStatus) }}
+                      style={{ background: statusHex(effectivePresence(role)) }}
                     />
                     <span className="min-w-0 truncate text-[12px] leading-tight font-semibold whitespace-nowrap text-white sm:text-[13px]">{role.name}</span>
                     {role.title && (
@@ -1616,9 +1621,11 @@ export function HallCanvas({
                     <span aria-hidden className="ml-auto shrink-0 text-[13px] leading-none text-[var(--sidebar-dim)]">×</span>
                   </span>
                   <span className="mt-0.5 line-clamp-2 h-[30px] text-[11px] leading-snug text-[#c9d4df]">
-                    {teaRoleId === role.id
-                      ? "在茶水角喝茶（久待命轮换）"
-                      : role.presenceNote || PRESENCE_LABEL[role.presenceStatus] || role.presenceStatus}
+                    {role.inMeeting && !role.isManager
+                      ? `在会议区开会${role.meetingGroupName ? `（${role.meetingGroupName}）` : ""}`
+                      : teaRoleId === role.id
+                        ? "在茶水角喝茶（久待命轮换）"
+                        : role.presenceNote || PRESENCE_LABEL[role.presenceStatus] || role.presenceStatus}
                   </span>
                 </>
               ) : (
@@ -1626,7 +1633,7 @@ export function HallCanvas({
                   <span
                     aria-hidden
                     className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ background: statusHex(role.presenceStatus) }}
+                    style={{ background: statusHex(effectivePresence(role)) }}
                   />
                   <span className="truncate text-[11px] leading-tight font-medium whitespace-nowrap text-[#e6edf3]">{role.title || role.name}</span>
                 </>
@@ -1638,7 +1645,9 @@ export function HallCanvas({
       {/* 状态小字与视角按钮（标题文案已按用户要求去掉，只留状态行） */}
       <div className="absolute top-3 left-3 z-30 max-w-[52%] rounded-lg bg-[#16202b]/85 px-3 py-1.5 backdrop-blur-sm sm:max-w-none">
         <p className="text-[11px] leading-snug text-[#c9d4df] sm:text-xs">
-          {busy ? `${busy} 位角色正在忙碌` : justDone ? "本轮已完成，角色在休息角" : teaRoleId != null ? `${roles.find((r) => r.id === teaRoleId)?.name ?? "一位角色"} 在茶水角喝茶，其余待命` : "全员待命"}<span className="hidden sm:inline">{busy || justDone || teaRoleId != null ? "" : "，发一条需求就能开工"}</span>
+          {attendees.length > 1
+            ? `${meetingGroupName ? `「${meetingGroupName}」` : ""}开会中 · ${attendees.length} 位角色在会议区`
+            : busy ? `${busy} 位角色正在忙碌` : justDone ? "本轮已完成，角色在休息角" : teaRoleId != null ? `${roles.find((r) => r.id === teaRoleId)?.name ?? "一位角色"} 在茶水角喝茶，其余待命` : "全员待命"}<span className="hidden sm:inline">{attendees.length > 1 || busy || justDone || teaRoleId != null ? "" : "，发一条需求就能开工"}</span>
         </p>
         {notice && (
           <p className="mt-0.5 text-[11px] leading-snug text-[var(--accent)]">{notice}</p>

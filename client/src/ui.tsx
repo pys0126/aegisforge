@@ -22,6 +22,25 @@ export const PRESENCE_LABEL: Record<string, string> = {
   idle: "空闲", parsing: "解析资料", thinking: "思考中", working: "执行中",
   meeting: "开会分派", reviewing: "等待评审", waiting_approval: "等待审批", error: "出错了", done: "刚完成",
 };
+
+// 开会参会成员的真实 presence 仍是 idle/done（派活语义不变），
+// 但人在会议区：名牌/徽标/状态点按「开会中」展示，与大厅站位同步。
+export function effectivePresence(
+  role: Pick<Role, "presenceStatus" | "inMeeting">,
+): string {
+  return role.inMeeting &&
+    (role.presenceStatus === "idle" || role.presenceStatus === "done")
+    ? "meeting" : role.presenceStatus;
+}
+export function presenceLabel(
+  role: Pick<Role, "presenceStatus" | "inMeeting" | "isManager">,
+): string {
+  if (role.inMeeting && !role.isManager &&
+      (role.presenceStatus === "idle" || role.presenceStatus === "done")) {
+    return "开会中";
+  }
+  return PRESENCE_LABEL[role.presenceStatus] ?? role.presenceStatus;
+}
 export const TASK_LABEL: Record<string, string> = {
   pending_analysis: "待分析", decomposed: "已拆解", queued: "排队", parsing: "解析中",
   running: "执行中", review: "待评审", rework: "返工", acceptance: "待验收",

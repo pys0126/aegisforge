@@ -28,7 +28,7 @@ AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（
 
 - 纯 CPU Canvas 等距渲染，**不依赖 WebGL**，低端手机也能流畅打开；拖动平移、滚轮/双指缩放、全景与巡查视角。
 - 四种动物形象（小牛、青蛙、袋鼠、小河马）Canvas 手绘，创建角色时洗牌随机分配并持久化，也可在角色管理里改选。
-- **状态驱动走位**：解析中去资料区、开会去会议桌、干活回工位、等待评审去评审区、久待命轮换去茶水角喝茶；走路有步态与朝向、坐下有落座过渡、刷手机/干活/开会有不同坐姿，呼吸眨眼等微动作齐全。
+- **状态驱动走位**：解析中去资料区、干活回工位、等待评审去评审区、久待命轮换去茶水角喝茶；经理思考/开会分派时，该群待命成员全员去会议区围桌开会（正在执行的成员留在工位，人数多时外圈加座），会议结束各回原位；走路有步态与朝向、坐下有落座过渡、刷手机/干活/开会有不同坐姿，呼吸眨眼等微动作齐全。
 - **零穿模**：每人一个独立座位槽、行走互相避让、名牌避开别人的头、区域标签不被遮挡；溢出时排队等待而不是叠在一起。
 - 切页/刷新恢复位置、姿势、视角与选中状态，不重演走路动画；只有状态真的变了才走。
 
@@ -307,7 +307,7 @@ It is not a chatbot wrapper. Tasks run on a full state machine; dispatch is idem
 
 ### Features
 
-- **2.5D R&D hall** — pure Canvas isometric rendering, four hand-drawn animal avatars (calf, frog, kangaroo, hippo), status-driven movement between desks / meeting table / review area / tea corner, walk cycles, sitting transitions, zero overlap (one seat slot per role, path avoidance, nameplate de-confliction), and state restore across page switches and refreshes.
+- **2.5D R&D hall** — pure Canvas isometric rendering, four hand-drawn animal avatars (calf, frog, kangaroo, hippo), status-driven movement between desks / meeting table / review area / tea corner (when the manager is thinking or dispatching, all idle members of that group gather around the meeting table — busy members stay at their desks, extra chairs appear for large groups), walk cycles, sitting transitions, zero overlap (one seat slot per role, path avoidance, nameplate de-confliction), and state restore across page switches and refreshes.
 - **Project group chat** — per-group members, OpenCode working directory and auto-accept switch; drag-to-reorder + pinning persisted server-side; image/video/audio attachments parsed into structured feature cards you confirm before dispatch; @mentions; task and permission cards in-chat; one-click stop for the whole group. Creating a group can clone a Git repo (https or `git@` SSH, optional branch) into `~/workspace/<repo>` under the OpenCode server user's home directory (auto-created; a non-empty target aborts instead of overwriting; tokens in the URL are never stored or logged). Deleting a group optionally deletes its project directory on the server via `rm -rf` (unchecked by default, path + server shown, shallow/system/shared/default directories refused, failure aborts the group deletion). All operation feedback across the Space is a top-center toast (success/error/info, auto-dismiss, stacking) instead of inline notice rows.
 - **Task board** — paginated table with group/status/keyword filters, task detail dialog (description, delivery, OpenCode session, diff summary), approve / stop / retry / delete.
 - **Role management** — bind each role to an OpenCode server + model (dispatch always uses OpenCode's default `build` agent), custom system prompt, skills, animal avatar; unbound roles fail loudly instead of pretending to work.

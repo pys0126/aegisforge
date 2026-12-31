@@ -31,7 +31,7 @@ export function initialTeaState(): TeaState {
   };
 }
 
-type TeaRole = Pick<Role, "id" | "presenceStatus" | "enabled" | "presenceUpdatedAt">;
+type TeaRole = Pick<Role, "id" | "presenceStatus" | "enabled" | "presenceUpdatedAt" | "inMeeting">;
 
 function idleSince(role: TeaRole, state: TeaState, now: number): number {
   const serverAt = Date.parse(role.presenceUpdatedAt ?? "");
@@ -64,12 +64,14 @@ export function advanceTea(
     }
   }
 
-  // 正在喝茶：到期回工位；状态变化（开工/开会/评审等）或被停用/删除立即中断。
+  // 正在喝茶：到期回工位；状态变化（开工/评审等）、被叫去开会
+  // （inMeeting）或被停用/删除立即中断，起身去会议区。
   // 自然到期按 teaUntil 记结束时间：切页/刷新离开期间到期的，回来后
   // 冷却与轮间隔按真实结束时刻算，不会因为回来晚就重新计时。
   if (next.teaRoleId != null) {
     const current = byId.get(next.teaRoleId);
-    const interrupted = !current || !current.enabled || current.presenceStatus !== "idle";
+    const interrupted = !current || !current.enabled ||
+      current.presenceStatus !== "idle" || current.inMeeting;
     if (interrupted || now >= next.teaUntil) {
       const endedAt = interrupted ? now : Math.min(now, next.teaUntil || now);
       next.lastTeaEndAt.set(next.teaRoleId, endedAt);
@@ -85,7 +87,7 @@ export function advanceTea(
   if (next.lastAnyTeaEndAt && now - next.lastAnyTeaEndAt < config.gapMs) return next;
 
   const eligible = roles
-    .filter((r) => r.enabled && r.presenceStatus === "idle")
+    .filter((r) => r.enabled && r.presenceStatus === "idle" && !r.inMeeting)
     .filter((r) => now - idleSince(r, next, now) >= config.idleThresholdMs)
     .filter((r) => {
       const last = next.lastTeaEndAt.get(r.id);

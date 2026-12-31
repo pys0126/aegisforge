@@ -10,7 +10,10 @@ import { useTeaRotation } from "./tea";
 import { loadHallSnapshot, saveHallSelected } from "./hall-state";
 import { ChatPage } from "./chat";
 import { LogsPage, RolesPage, ServersPage, SettingsPage, TasksPage } from "./admin";
-import { Avatar, Badge, PRESENCE_LABEL, fmtTime, type Role } from "./ui";
+import {
+  Avatar, Badge, PRESENCE_LABEL, effectivePresence, fmtTime, presenceLabel,
+  type Role,
+} from "./ui";
 import { Toasts } from "./toast";
 
 const NAV = [
@@ -170,6 +173,29 @@ export function App() {
   );
 }
 
+// 开会全员到场的防抖：经理状态短暂闪烁（thinking→reviewing→thinking
+// 之类）不立刻全员起身/散会，开会开始与结束各等约 2 秒确认；会议
+// 进行中成员加入/离席干活则即时更新。首次挂载（切页回来/刷新）
+// 若正在开会直接按参会名单落位，不重演走路——场景快照恢复也以此为准。
+function useStableMeetingRoles(roles: Role[]): Role[] {
+  const rawKey = roles.filter((r) => r.inMeeting).map((r) => r.id).join(",");
+  const [stableKey, setStableKey] = useState(rawKey);
+  useEffect(() => {
+    if (rawKey === stableKey) return;
+    if (rawKey && stableKey) {
+      setStableKey(rawKey);
+      return;
+    }
+    const timer = window.setTimeout(() => setStableKey(rawKey), 2000);
+    return () => window.clearTimeout(timer);
+  }, [rawKey, stableKey]);
+  if (rawKey === stableKey) return roles;
+  const stableIds = new Set(stableKey ? stableKey.split(",").map(Number) : []);
+  return roles.map((r) =>
+    stableIds.has(r.id) === r.inMeeting
+      ? r : { ...r, inMeeting: stableIds.has(r.id) });
+}
+
 function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackRoles: Role[] }) {
   const hall = useQuery({
     queryKey: ["hall"],
@@ -182,7 +208,7 @@ function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackR
   });
   // 大厅数据还没回来/轮询失败时用外壳已有的角色垫底，
   // 避免场景先空无一人、数据到了再整批冒出来（像刷新一样闪）。
-  const roles = hall.data?.roles ?? fallbackRoles;
+  const roles = useStableMeetingRoles(hall.data?.roles ?? fallbackRoles);
   // selectedId 只代表用户明确点选的角色：默认没点选时大厅只显示小名牌，
   // 不展开详情大卡片、不聚焦视角；下方详情卡没点选时仍默认展示经理。
   // 选中状态保存下来：切到其他页面再切回、或刷新后，仍选中同一个人
@@ -218,15 +244,17 @@ function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackR
                   <p className="text-sm text-[var(--dim)]">{selected.title || "未设职位"}</p>
                 </div>
                 <Badge
-                  text={PRESENCE_LABEL[selected.presenceStatus] ?? selected.presenceStatus}
-                  status={selected.presenceStatus}
+                  text={presenceLabel(selected)}
+                  status={effectivePresence(selected)}
                 />
               </div>
               <dl className="mt-4 space-y-2 text-sm">
                 <div className="flex gap-2">
                   <dt className="w-20 shrink-0 text-[var(--dim)]">当前动态</dt>
                   {/* 预留两行高度：动态文案变长变短时卡片不上下跳 */}
-                  <dd className="min-h-10">{teaRoleId === selected.id ? "在茶水角喝茶（久待命轮换）" : selected.presenceNote || "在工位待命"}</dd>
+                  <dd className="min-h-10">{selected.inMeeting && !selected.isManager
+                    ? `在会议区开会${selected.meetingGroupName ? `（${selected.meetingGroupName}）` : ""}`
+                    : teaRoleId === selected.id ? "在茶水角喝茶（久待命轮换）" : selected.presenceNote || "在工位待命"}</dd>
                 </div>
                 <div className="flex gap-2">
                   <dt className="w-20 shrink-0 text-[var(--dim)]">当前任务</dt>
@@ -275,7 +303,7 @@ function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackR
                     <Avatar name={r.name} color={r.color} size={26} />
                     <span className="flex-1 truncate font-medium">{r.name}</span>
                     <span className="truncate text-xs text-[var(--dim)]">{r.title}</span>
-                    <Badge text={PRESENCE_LABEL[r.presenceStatus] ?? r.presenceStatus} status={r.presenceStatus} />
+                    <Badge text={presenceLabel(r)} status={effectivePresence(r)} />
                   </button>
                 </li>
               ))}

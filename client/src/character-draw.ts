@@ -17,7 +17,7 @@ export interface AnimalDrawOpts {
   s: number; // 每单位像素
   flip?: number; // 1 / -1
   backView?: boolean;
-  pose?: string; // walk/sitPhone/sitWork/sitMeeting/sitTea/sitRest/standParse/standReview/standError/stand/preview
+  pose?: string; // walk/sitPhone/sitWork/sitMeeting/sitListen/sitTea/sitRest/standParse/standReview/standError/stand/preview
   sitBlend?: number; // 0 站 1 坐
   walkCycle?: number;
   t?: number;
@@ -261,6 +261,13 @@ function armTargets(c: Ctx2, shoulderY: number): [[number, number], [number, num
     case "sitMeeting": {
       const wave = reduced ? 0 : Math.sin(t * 1.7 + phase) * 0.09;
       return [[-0.32, 0.68], [0.46, 0.94 + wave], true];
+    }
+    case "sitListen": {
+      // 听会：双手放会议桌上，偶尔一手轻点桌面（看资料/记要点）
+      const tapCycle = reduced ? 0 : (t * 0.13 + phase * 0.41) % 1;
+      const tap = tapCycle > 0.82
+        ? Math.sin(((tapCycle - 0.82) / 0.18) * Math.PI * 3) * 0.03 : 0;
+      return [[-0.3, 0.8 + sway], [0.3, 0.8 + tap], true];
     }
     case "sitTea": return [[-0.32, 0.6], [lerp(0.36, 0.15, sip), lerp(0.84, 1.1, sip)], true];
     case "sitRest":
@@ -668,10 +675,17 @@ export function drawAnimal(g: CanvasRenderingContext2D, o: AnimalDrawOpts): Anim
     phase,
     reduced,
     walkSwing: pose === "walk" && !reduced ? Math.sin(o.walkCycle ?? 0) * 0.22 : 0,
-    headYaw: !reduced && (pose === "sitMeeting" || pose === "sitTea" || pose === "stand")
+    headYaw: !reduced &&
+      (pose === "sitMeeting" || pose === "sitListen" || pose === "sitTea" || pose === "stand")
       ? Math.sin(t * 0.55 + phase) * 0.04 : 0,
     headDy: (pose === "sitPhone" ? -0.06 * (1 - (o.lookUp ?? 0)) : pose === "standParse" ? 0.04 : 0)
-      + (o.lookUp ?? 0) * 0.04,
+      + (o.lookUp ?? 0) * 0.04
+      // 听会偶尔点头：每约 7 秒一个错开的双点头小动作，不整齐划一
+      + (!reduced && pose === "sitListen" ? (() => {
+          const cycle = (t * 0.14 + phase * 0.37) % 1;
+          return cycle < 0.16
+            ? -0.04 * ((1 - Math.cos((cycle / 0.16) * Math.PI * 4)) / 2) : 0;
+        })() : 0),
     sip: o.sip ?? 0,
   };
   g.save();
