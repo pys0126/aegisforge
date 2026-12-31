@@ -15,16 +15,16 @@
 
 ## 中文
 
-AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（空间应用）：你在项目群聊里发布需求，**研发经理**（Muse 本人，后台 Agent）负责理解、拆任务、派活、评审和汇总；群里的**角色**（前端工程师、测试工程师……）各自绑定一台 [OpenCode](https://opencode.ai) 服务器和一个大模型，在服务器的真实工作目录里读代码、改文件、跑命令。所有人的状态实时呈现在一个 CPU 渲染的 2.5D 研发大厅里——谁在工位干活、谁在会议桌开会、谁在茶水角喝茶，一眼看清。
+AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（空间应用）：你在项目群聊里发布需求，**研发经理**（Muse 本人，后台 Agent）负责理解、拆任务、派活、评审和汇总；群里的**角色**（前端工程师、测试工程师……）各自绑定一台 [OpenCode](https://opencode.ai) 服务器和一个大模型，在服务器的真实工作目录里读代码、改文件、跑命令。所有人的状态实时呈现在一个 CPU 渲染的 2.5D 办公大厅里——谁在工位干活、谁在会议桌开会、谁在茶水角喝茶，一眼看清。
 
 它不是聊天机器人套壳：任务有完整状态机，派活有幂等与抢占防重复，经理唤醒有发件箱防卡死，OpenCode 的权限请求会变成群里的审批卡，开启「自动验收」的群甚至可以全自动运转——经理评审通过直接完成，权限也由经理按红线策略决策，你事后查记录即可。
 
 ### 功能清单
 
-#### 🏢 2.5D 研发大厅
+#### 🏢 2.5D 办公大厅
 
-![2.5D 研发大厅：动物角色按状态分布在工位、会议桌与休息角](docs/screenshots/hall.png)
-*研发大厅 / The 2.5D R&D hall — roles move between desks, the meeting table and the tea corner according to their live status.*
+![2.5D 办公大厅：动物角色按状态分布在工位、会议桌与休息角](docs/screenshots/hall.png)
+*办公大厅 / The 2.5D office hall — roles move between desks, the meeting table and the tea corner according to their live status.*
 
 - 纯 CPU Canvas 等距渲染，**不依赖 WebGL**，低端手机也能流畅打开；拖动平移、滚轮/双指缩放、全景与巡查视角。
 - 四种动物形象（小牛、青蛙、袋鼠、小河马）Canvas 手绘，创建角色时洗牌随机分配并持久化，也可在角色管理里改选。
@@ -80,7 +80,7 @@ AegisForge 是一个运行在 [Muse](https://muse.ai) 里的 TypeScript Space（
 - **防重复派活**：任务幂等键 + 派活抢占标记，同一任务同一轮只有一个派活调用能建会话/发 prompt，并发重复调用直接复用已有会话；返工在原会话继续，不重复开工。
 - **防卡死自愈**：经理唤醒先落发件箱再执行（去重、可重试、进程中断不丢）；交付/验收/依赖就绪自动推进排队任务；轮询自检发现长时间无进展会补唤醒并在群里提示，不会静默卡一夜。
 - **运行日志**：OpenCode 执行、任务步骤、经理调度、密码复制审计全记录（不含密码与密钥），含 token 用量统计。
-- **系统设置**：附件解析后「自动分派 / 确认后分派」两种模式。
+- **系统设置**：附件解析后「自动分派 / 确认后分派」两种模式；「站点外观」可改网站名称与 LOGO（png/jpg/webp/svg，≤2MB），侧边栏、顶部状态栏、浏览器标签标题与图标、大厅海报同步更新，可恢复默认。站名与 LOGO 是用户数据，存空间数据库/blob，不进源码仓库。
 
 ### 架构
 
@@ -204,6 +204,7 @@ aegisforge/
 | 任务 | `createTask` / `updateTask` / `stopGroupWork` | 手动建任务 / 验收·停止·重试·删除 / 全群停止 |
 | 权限 | `replyPermission` | 仅所有者审批 OpenCode 权限请求 |
 | 日志设置 | `listLogs` / `saveSettings` | 运行日志 / 自动分派模式 |
+| 站点外观 | `getSiteLogo` / `saveSiteName` / `uploadSiteLogo` / `resetSiteLogo` | LOGO 按版本号单独取（不进 bootstrap 轮询）/ 改站名 / 传 LOGO / 恢复默认 LOGO |
 | 经理专用 | `agentGetContext` / `agentPostMessage` | 读群上下文（不含密码）/ 以经理身份发言 |
 | 经理专用 | `agentCreateTasks` / `agentDispatchRole` / `agentSyncTask` | 拆任务（幂等）/ 派活（抢占）/ 同步执行状态 |
 | 经理专用 | `agentUpdateTask` / `agentReplyPermission` | 评审更新状态 / 全自动群权限决策（红线兜底） |
@@ -215,7 +216,7 @@ aegisforge/
 
 | 表 | 说明 |
 |---|---|
-| `settings` | 系统设置键值（如自动分派模式） |
+| `settings` | 系统设置键值（自动分派模式、站名、LOGO blob key 与版本号） |
 | `opencode_servers` | OpenCode 服务器：地址、密码（服务端存储）、默认目录、并发/超时、已同步模型列表 |
 | `roles` | 角色：绑定服务器+模型、系统提示词、动物形象、在场状态、当前任务 |
 | `groups` / `group_members` | 项目群：工作目录、自动验收开关、置顶与排序；群成员 |

@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check, ChevronLeft, ChevronRight, Copy, Eye, KeyRound, Loader2, OctagonX,
-  Pencil, PlugZap, Plus, RotateCcw, Search, Trash2,
+  Pencil, PlugZap, Plus, RotateCcw, Search, Trash2, Upload,
 } from "lucide-react";
 import { api } from "./api";
 import { ANIMAL_KINDS, animalKindOf, drawAnimalPreview } from "./character-draw";
@@ -11,10 +11,12 @@ import { toast } from "./toast";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
-  AVATAR_LABEL, Avatar, Badge, Field, Modal, TASK_LABEL, btnGhost, btnPrimary,
+  AVATAR_LABEL, Avatar, Badge, DEFAULT_SITE_NAME, Field, Modal, SiteLogo,
+  TASK_LABEL, btnGhost, btnPrimary,
   effectivePresence, fmtTime, inputCls, presenceLabel,
   type OcServer, type Role, type Task
 } from "./ui";
+import { fileToBase64 } from "@hatch/space-sdk/client";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -1148,7 +1150,12 @@ export function LogsPage() {
 }
 
 /* ---------------- 系统设置 ---------------- */
-export function SettingsPage({ autoDispatch }: { autoDispatch: boolean }) {
+const LOGO_ACCEPT = "image/png,image/jpeg,image/webp,image/svg+xml";
+const LOGO_MAX_BYTES = 2 * 1024 * 1024;
+
+export function SettingsPage({ autoDispatch, siteName, siteLogoVersion, logoUrl }: {
+  autoDispatch: boolean; siteName: string; siteLogoVersion: number; logoUrl: string | null;
+}) {
   const invalidate = useInvalidate(["bootstrap"]);
   const save = useMutation({
     networkMode: "always", retry: 0,
@@ -1172,9 +1179,152 @@ export function SettingsPage({ autoDispatch }: { autoDispatch: boolean }) {
       toast.error(`保存失败：${friendlyError(e)}`);
     },
   });
+
+  // ----- 站点外观：网站名称 + LOGO -----
+  const [nameInput, setNameInput] = useState(siteName);
+  const [nameError, setNameError] = useState("");
+  const prevSiteName = useRef(siteName);
+  useEffect(() => {
+    // 服务端站名变了且用户没在改输入框时同步过来，不覆盖正在输入的内容
+    if (prevSiteName.current !== siteName) {
+      setNameInput((cur) => (cur === prevSiteName.current ? siteName : cur));
+      prevSiteName.current = siteName;
+    }
+  }, [siteName]);
+  const saveName = useMutation({
+    networkMode: "always", retry: 0,
+    mutationFn: (v: string) => api.saveSiteName({ siteName: v }),
+    onSuccess: (r) => {
+      prevSiteName.current = r.siteName;
+      setNameInput(r.siteName);
+      setNameError("");
+      toast.success("网站名称已保存。");
+      invalidate();
+    },
+    onError: (e) => toast.error(`保存失败：${friendlyError(e)}`),
+  });
+  const submitName = (v: string) => {
+    const trimmed = v.trim();
+    if (!trimmed) { setNameError("网站名称不能为空，填一个名字再保存。"); return; }
+    setNameError("");
+    saveName.mutate(trimmed);
+  };
+
+  const [logoPreview, setLogoPreview] = useState<string | null>(null);
+  const logoInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => () => {
+    if (logoPreview) URL.revokeObjectURL(logoPreview);
+  }, [logoPreview]);
+  const uploadLogo = useMutation({
+    networkMode: "always", retry: 0,
+    mutationFn: async (file: File) => {
+      const { dataBase64 } = await fileToBase64(file);
+      return api.uploadSiteLogo({
+        mime: file.type as "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml",
+        dataBase64,
+      });
+    },
+    onSuccess: () => {
+      toast.success("LOGO 已更新。");
+      invalidate();
+    },
+    onError: (e) => {
+      setLogoPreview(null);
+      toast.error(`LOGO 上传失败：${friendlyError(e)}`);
+    },
+  });
+  const resetLogo = useMutation({
+    networkMode: "always", retry: 0,
+    mutationFn: () => api.resetSiteLogo({}),
+    onSuccess: () => {
+      setLogoPreview(null);
+      toast.success("已恢复默认 LOGO。");
+      invalidate();
+    },
+    onError: (e) => toast.error(`恢复失败：${friendlyError(e)}`),
+  });
+  const onPickLogo = (file: File | undefined) => {
+    if (!file) return;
+    if (!LOGO_ACCEPT.split(",").includes(file.type)) {
+      toast.error("LOGO 只支持 png、jpg、webp、svg 图片。");
+      return;
+    }
+    if (file.size > LOGO_MAX_BYTES) {
+      toast.error("LOGO 图片不能超过 2MB，压缩一下再传。");
+      return;
+    }
+    setLogoPreview(URL.createObjectURL(file));
+    uploadLogo.mutate(file);
+  };
+
   return (
     <div className="mx-auto max-w-2xl p-4 sm:p-6">
       <h2 className="mb-4 text-lg font-semibold">系统设置</h2>
+      <section aria-label="站点外观" className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h3 className="font-semibold">站点外观</h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          网站名称和 LOGO 会同步到侧边栏、顶部状态栏和浏览器标签，刷新和换设备都保留。
+        </p>
+        <div className="mt-4 flex items-start gap-4">
+          <div className="shrink-0 text-center">
+            {logoPreview ? (
+              <img src={logoPreview} alt="新 LOGO 预览"
+                className="h-16 w-16 rounded-xl bg-[var(--surface-2)] object-contain" />
+            ) : (
+              <SiteLogo url={logoUrl} size={64} />
+            )}
+            <p className="mt-1.5 text-xs text-[var(--dim)]">
+              {uploadLogo.isPending ? "上传中…" : siteLogoVersion > 0 || logoPreview ? "当前 LOGO" : "默认 LOGO"}
+            </p>
+          </div>
+          <div className="min-w-0 flex-1 space-y-3">
+            <div>
+              <label htmlFor="site-name" className="mb-1 block text-sm font-medium">网站名称</label>
+              <div className="flex flex-wrap gap-2">
+                <input id="site-name" aria-label="网站名称" className={`${inputCls} min-w-0 flex-1`}
+                  value={nameInput} placeholder={DEFAULT_SITE_NAME}
+                  {...FIELDS.saveSiteName.siteName}
+                  onChange={(e) => { setNameInput(e.target.value); setNameError(""); }}
+                  onKeyDown={(e) => { if (e.key === "Enter") submitName(nameInput); }} />
+                <button type="button" className={btnPrimary}
+                  disabled={saveName.isPending || nameInput.trim() === siteName}
+                  onClick={() => submitName(nameInput)}>
+                  {saveName.isPending ? "保存中…" : "保存名称"}
+                </button>
+                {siteName !== DEFAULT_SITE_NAME && (
+                  <button type="button" className={btnGhost} disabled={saveName.isPending}
+                    onClick={() => submitName(DEFAULT_SITE_NAME)}>
+                    恢复默认名称
+                  </button>
+                )}
+              </div>
+              {nameError && <p role="alert" className="mt-1 text-sm text-[var(--bad)]">{nameError}</p>}
+            </div>
+            <div>
+              <span className="mb-1 block text-sm font-medium">LOGO 图片</span>
+              <div className="flex flex-wrap gap-2">
+                <input ref={logoInputRef} type="file" accept={LOGO_ACCEPT} className="hidden"
+                  aria-label="选择 LOGO 图片"
+                  onChange={(e) => { onPickLogo(e.target.files?.[0]); e.target.value = ""; }} />
+                <button type="button" className={btnGhost} disabled={uploadLogo.isPending}
+                  onClick={() => logoInputRef.current?.click()}>
+                  <Upload size={16} aria-hidden />
+                  {uploadLogo.isPending ? "上传中…" : "上传 LOGO"}
+                </button>
+                <button type="button" className={btnGhost}
+                  disabled={resetLogo.isPending || (siteLogoVersion === 0 && !logoPreview)}
+                  onClick={() => resetLogo.mutate()}>
+                  <RotateCcw size={16} aria-hidden />
+                  恢复默认 LOGO
+                </button>
+              </div>
+              <p className="mt-1 text-xs text-[var(--dim)]">
+                支持 png、jpg、webp、svg，最大 2MB；方形图片效果最好，显示时居中完整呈现不裁切。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
       <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
         <h3 className="font-semibold">需求分派方式</h3>
         <p className="mt-1 text-sm text-[var(--dim)]">

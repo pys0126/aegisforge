@@ -225,6 +225,48 @@ async function getSetting(ctx: Ctx, key: string, fallback: string): Promise<stri
   return row?.value ?? fallback;
 }
 
+async function setSetting(ctx: Ctx, key: string, value: string) {
+  const db = dbOf(ctx);
+  const [old] = await db.select().from(schema.settings).where(eq(schema.settings.key, key));
+  if (old) await db.update(schema.settings).set({ value }).where(eq(schema.settings.key, key));
+  else await db.insert(schema.settings).values({ key, value });
+}
+
+// 站点外观（系统设置可改）：站名与 LOGO 都是用户数据，存 settings 表，
+// LOGO 图片本体存 blob。bootstrap 轮询只带站名 + LOGO 版本号（小），
+// 图片 URL 由 getSiteLogo 按版本单独取，客户端按版本缓存，不拖慢轮询。
+const DEFAULT_SITE_NAME = "研发中心";
+const SITE_LOGO_MAX_BYTES = 2 * 1024 * 1024;
+const SITE_LOGO_MIME_EXT: Record<string, string> = {
+  "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/svg+xml": "svg",
+};
+async function siteBranding(ctx: Ctx) {
+  const [name, logoKey, logoVersion] = await Promise.all([
+    getSetting(ctx, "site_name", ""),
+    getSetting(ctx, "site_logo_blob_key", ""),
+    getSetting(ctx, "site_logo_version", "0"),
+  ]);
+  return {
+    siteName: name.trim() || DEFAULT_SITE_NAME,
+    logoBlobKey: logoKey,
+    logoVersion: logoKey ? Number(logoVersion) || 1 : 0,
+  };
+}
+function looksLikeLogo(mime: string, bytes: Uint8Array): boolean {
+  if (mime === "image/png") return bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50;
+  if (mime === "image/jpeg") return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8;
+  if (mime === "image/webp") {
+    return bytes.length > 12
+      && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF"
+      && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP";
+  }
+  if (mime === "image/svg+xml") {
+    const head = new TextDecoder().decode(bytes.subarray(0, 2048)).toLowerCase();
+    return head.includes("<svg");
+  }
+  return false;
+}
+
 // 经理当前正在处理哪个群（大厅开会判定用）：唤醒经理、经理读群上下文/
 // 发言/拆任务/派活/评审时写入，agentFinish 收尾时清除。经理思考/开会
 // 分派状态下，该群成员全员去会议区；只有一个经理，多群同时有动静时
@@ -2598,6 +2640,8 @@ export const Actions = {
       }),
       autoDispatch: z.boolean(),
       isOwner: z.boolean(),
+      siteName: z.string(),
+      siteLogoVersion: z.number(),
     }),
     async handler(ctx) {
       await ensureSeed(ctx);
@@ -2623,12 +2667,30 @@ export const Actions = {
         },
         autoDispatch: (await getSetting(ctx, "auto_dispatch", "1")) === "1",
         isOwner: isOwner(ctx),
+        ...(await siteBranding(ctx).then((b) => ({
+          siteName: b.siteName, siteLogoVersion: b.logoVersion,
+        }))),
       };
     },
   }),
 
+  getSiteLogo: defineAction({
+    description: "读取站点 LOGO 图片地址（按版本号单独取，不进 bootstrap 轮询）；未上传时 url 为 null。",
+    request: z.object({}),
+    response: z.object({ url: z.string().nullable(), version: z.number() }),
+    async handler(ctx) {
+      const b = await siteBranding(ctx);
+      if (!b.logoBlobKey) return { url: null, version: 0 };
+      try {
+        return { url: await ctx.blobs.getUrl(b.logoBlobKey), version: b.logoVersion };
+      } catch {
+        return { url: null, version: b.logoVersion };
+      }
+    },
+  }),
+
   getHall: defineAction({
-    description: "读取研发大厅数据：角色在场状态、统计与最近动态。",
+    description: "读取办公大厅数据：角色在场状态、统计与最近动态。",
     request: z.object({}),
     response: z.object({
       roles: z.array(roleOut),
@@ -3977,6 +4039,67 @@ export const Actions = {
       const [old] = await db.select().from(schema.settings).where(eq(schema.settings.key, "auto_dispatch"));
       if (old) await db.update(schema.settings).set({ value }).where(eq(schema.settings.key, "auto_dispatch"));
       else await db.insert(schema.settings).values({ key: "auto_dispatch", value });
+      ctx.invalidateQueries({ queryKeys: [["bootstrap"]] });
+      return { ok: true };
+    },
+  }),
+  saveSiteName: defineAction({
+    description: "保存网站名称（系统设置「站点外观」）：侧边栏、顶部状态栏与浏览器标签标题同步更新。",
+    request: z.object({ siteName: z.string().trim().min(1, "网站名称不能为空。").max(30) }),
+    response: z.object({ ok: z.boolean(), siteName: z.string() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      await setSetting(ctx, "site_name", args.siteName);
+      ctx.invalidateQueries({ queryKeys: [["bootstrap"]] });
+      return { ok: true, siteName: args.siteName };
+    },
+  }),
+
+  uploadSiteLogo: defineAction({
+    description: "上传站点 LOGO 图片（png/jpg/webp/svg，最大 2MB）：存入空间，侧边栏等 LOGO 位同步替换。",
+    request: z.object({
+      mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
+      // 2MB 图片 base64 约 2.8M 字符，留一点余量，字节数在 handler 里再卡死
+      dataBase64: z.string().min(1).max(2_900_000),
+    }),
+    response: z.object({ ok: z.boolean(), version: z.number(), url: z.string().nullable() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      let bytes: Uint8Array;
+      try { bytes = base64ToBytes(args.dataBase64); }
+      catch { throw new Error("图片数据损坏，换一张再试。"); }
+      if (bytes.length > SITE_LOGO_MAX_BYTES) throw new Error("LOGO 图片不能超过 2MB。");
+      if (!looksLikeLogo(args.mime, bytes)) {
+        throw new Error("这张图片的格式对不上，请上传 png、jpg、webp 或 svg 图片。");
+      }
+      const prev = await siteBranding(ctx);
+      const version = Date.now();
+      const blobKey = `site-logo/logo-${version}.${SITE_LOGO_MIME_EXT[args.mime]}`;
+      await ctx.blobs.put(blobKey, bytes, { contentType: args.mime });
+      await setSetting(ctx, "site_logo_blob_key", blobKey);
+      await setSetting(ctx, "site_logo_version", String(version));
+      if (prev.logoBlobKey && prev.logoBlobKey !== blobKey) {
+        try { await ctx.blobs.delete(prev.logoBlobKey); } catch { /* 旧图删不掉不影响新图 */ }
+      }
+      ctx.invalidateQueries({ queryKeys: [["bootstrap"]] });
+      let url: string | null = null;
+      try { url = await ctx.blobs.getUrl(blobKey); } catch { url = null; }
+      return { ok: true, version, url };
+    },
+  }),
+
+  resetSiteLogo: defineAction({
+    description: "恢复默认 LOGO：清除已上传的站点 LOGO 图片。",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const prev = await siteBranding(ctx);
+      await setSetting(ctx, "site_logo_blob_key", "");
+      await setSetting(ctx, "site_logo_version", "0");
+      if (prev.logoBlobKey) {
+        try { await ctx.blobs.delete(prev.logoBlobKey); } catch { /* 删不掉也不影响恢复默认 */ }
+      }
       ctx.invalidateQueries({ queryKeys: [["bootstrap"]] });
       return { ok: true };
     },

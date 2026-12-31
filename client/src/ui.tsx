@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { Building2, X } from "lucide-react";
 import type { ApiResponse } from "./api";
 import { api } from "./api";
 
@@ -157,4 +157,22 @@ export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export const DEFAULT_SITE_NAME = "研发中心";
+
+// 站点 LOGO：上传过就显示图片（方形 contain），没上传显示默认标记。
+export function SiteLogo({ url, size = 36 }: { url: string | null; size?: number }) {
+  if (url) {
+    return (
+      <img src={url} alt="" style={{ width: size, height: size }}
+        className="shrink-0 rounded-lg bg-[var(--surface-2)] object-contain" />
+    );
+  }
+  return (
+    <span aria-hidden style={{ width: size, height: size }}
+      className="inline-flex shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+      <Building2 size={Math.round(size * 0.58)} />
+    </span>
+  );
 }

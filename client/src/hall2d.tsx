@@ -11,7 +11,7 @@ import {
   SCENE_SNAPSHOT_FRESH_MS, loadHallSnapshot, saveHallScene,
 } from "./hall-state";
 
-// CPU 2.5D 研发大厅（唯一大厅，已去掉 WebGL 3D）：Canvas 2D 等距投影
+// CPU 2.5D 办公大厅（唯一大厅，已去掉 WebGL 3D）：Canvas 2D 等距投影
 // 绘制，不依赖 WebGL，普通手机 CPU 可跑。经理玻璃办公室、工位、会议桌、
 // 资料书架、评审白板、休息角、茶水角、服务器柜、绿植齐全；四种动物
 // 形象程序化绘制；待命刷手机、执行干活、解析/开会/评审/休息/茶水角
@@ -284,7 +284,7 @@ function roundRectPath(
 const STATIC_MIN = { x: -20, y: -14.5 };
 const STATIC_SS = 28; // 每 iso 单位像素，放大时平滑缩放
 
-function drawStaticLayer(kx: number): HTMLCanvasElement {
+function drawStaticLayer(kx: number, siteName: string): HTMLCanvasElement {
   const c = document.createElement("canvas");
   c.width = Math.round(40 * STATIC_SS);
   c.height = Math.round(26 * STATIC_SS);
@@ -419,8 +419,14 @@ function drawStaticLayer(kx: number): HTMLCanvasElement {
     ellipse(g, c2.x, c2.y, s * 0.23, s * 0.23, "#4a90b8");
     const tp = P(x, -1.68, 1.62);
     g.fillStyle = "rgba(230,237,243,0.92)";
-    g.font = `700 ${Math.round(s * 0.34)}px 'PingFang SC','Microsoft YaHei',sans-serif`;
-    g.fillText("研发中心", tp.x, tp.y);
+    // 海报站名跟随系统设置；名字长就缩小字号塞进海报，不溢出
+    let posterPx = Math.round(s * 0.34);
+    g.font = `700 ${posterPx}px 'PingFang SC','Microsoft YaHei',sans-serif`;
+    while (posterPx > 6 && g.measureText(siteName).width > s * 1.05) {
+      posterPx -= 1;
+      g.font = `700 ${posterPx}px 'PingFang SC','Microsoft YaHei',sans-serif`;
+    }
+    g.fillText(siteName, tp.x, tp.y);
     const clock = P(x, 1.1, 2.75);
     ellipse(g, clock.x, clock.y, s * 0.3, s * 0.34, "#e6edf3");
     g.strokeStyle = "#33465a"; g.lineWidth = 3;
@@ -761,11 +767,11 @@ interface Hall2DApi {
 }
 
 export function HallCanvas({
-  roles, selectedId, onSelect, teaRoleId, notice,
+  roles, selectedId, onSelect, teaRoleId, notice, siteName = "研发中心",
 }: {
   roles: Role[]; selectedId: number | null;
   onSelect: (id: number | null) => void; teaRoleId: number | null;
-  notice?: string;
+  notice?: string; siteName?: string;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -778,6 +784,8 @@ export function HallCanvas({
   selectedRef.current = selectedId;
   const teaRef = useRef(teaRoleId);
   teaRef.current = teaRoleId;
+  const siteNameRef = useRef(siteName);
+  siteNameRef.current = siteName;
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const suppressOverviewRef = useRef(false);
@@ -844,7 +852,7 @@ export function HallCanvas({
     const onVisibility = () => { if (document.hidden) saveScene(); };
     window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", onVisibility);
-    let staticLayer: { canvas: HTMLCanvasElement; kx: number } | null = null;
+    let staticLayer: { canvas: HTMLCanvasElement; kx: number; siteName: string } | null = null;
     let lastScale = 20;
     let dragging = false;
 
@@ -1073,8 +1081,9 @@ export function HallCanvas({
       g.fillStyle = bg;
       g.fillRect(0, 0, size.w, size.h);
 
-      if (!staticLayer || Math.abs(staticLayer.kx - kx) > 0.01) {
-        staticLayer = { canvas: drawStaticLayer(kx), kx };
+      if (!staticLayer || Math.abs(staticLayer.kx - kx) > 0.01
+        || staticLayer.siteName !== siteNameRef.current) {
+        staticLayer = { canvas: drawStaticLayer(kx, siteNameRef.current), kx, siteName: siteNameRef.current };
       }
       g.imageSmoothingEnabled = true;
       g.drawImage(
@@ -1584,7 +1593,7 @@ export function HallCanvas({
       <canvas
         ref={canvasRef}
         role="img"
-        aria-label={`CPU 2.5D 研发大厅办公室：${roles.map((r) => `${r.name} ${presenceLabel(r)}`).join("，")}`}
+        aria-label={`CPU 2.5D 办公大厅办公室：${roles.map((r) => `${r.name} ${presenceLabel(r)}`).join("，")}`}
         className="absolute inset-0 block h-full w-full cursor-grab active:cursor-grabbing"
       />
       {/* 头顶名牌：默认状态点+岗位小药丸，点选后展开详情大卡片 */}

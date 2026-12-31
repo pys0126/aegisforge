@@ -11,13 +11,13 @@ import { loadHallSnapshot, saveHallSelected } from "./hall-state";
 import { ChatPage } from "./chat";
 import { LogsPage, RolesPage, ServersPage, SettingsPage, TasksPage } from "./admin";
 import {
-  Avatar, Badge, PRESENCE_LABEL, effectivePresence, fmtTime, presenceLabel,
-  type Role,
+  Avatar, Badge, DEFAULT_SITE_NAME, PRESENCE_LABEL, SiteLogo, effectivePresence,
+  fmtTime, presenceLabel, type Role,
 } from "./ui";
 import { Toasts } from "./toast";
 
 const NAV = [
-  { id: "hall", label: "研发大厅", icon: Building2 },
+  { id: "hall", label: "办公大厅", icon: Building2 },
   { id: "chat", label: "项目群聊", icon: MessagesSquare },
   { id: "tasks", label: "任务看板", icon: ClipboardList },
   { id: "roles", label: "角色管理", icon: Users },
@@ -38,6 +38,26 @@ export function App() {
     placeholderData: keepPreviousData,
   });
   const data = bootstrap.data;
+  const siteName = data?.siteName || DEFAULT_SITE_NAME;
+  const siteLogoVersion = data?.siteLogoVersion ?? 0;
+  // LOGO 图片单独按版本号取并缓存，bootstrap 轮询只带版本号
+  const siteLogo = useQuery({
+    queryKey: ["site-logo", siteLogoVersion],
+    queryFn: () => api.getSiteLogo({}),
+    enabled: siteLogoVersion > 0,
+    staleTime: Infinity,
+  });
+  const logoUrl = siteLogoVersion > 0 ? siteLogo.data?.url ?? null : null;
+  useEffect(() => { document.title = siteName; }, [siteName]);
+  useEffect(() => {
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) {
+      link = document.createElement("link");
+      link.rel = "icon";
+      document.head.appendChild(link);
+    }
+    link.href = logoUrl ?? "data:,";
+  }, [logoUrl]);
   const manager = data?.roles.find((r) => r.isManager);
   const go = (p: string) => setPage(p as Page);
 
@@ -48,8 +68,13 @@ export function App() {
       {/* 桌面侧栏 */}
       <aside className="hidden w-56 shrink-0 flex-col bg-[var(--sidebar)] text-[var(--sidebar-text)] md:flex">
         <div className="px-5 pt-safe">
-          <p className="pt-5 text-base font-semibold text-white">研发中心</p>
-          <p className="mt-0.5 text-xs text-[var(--sidebar-dim)]">经理调度 · 角色协作</p>
+          <div className="flex items-center gap-2.5 pt-5">
+            <SiteLogo url={logoUrl} size={36} />
+            <div className="min-w-0">
+              <p className="truncate text-base font-semibold text-white">{siteName}</p>
+              <p className="mt-0.5 truncate text-xs text-[var(--sidebar-dim)]">经理调度 · 角色协作</p>
+            </div>
+          </div>
         </div>
         <nav aria-label="主菜单" className="mt-6 min-h-0 flex-1 space-y-1 overflow-y-auto px-3">
           {NAV.map((item) => (
@@ -93,7 +118,10 @@ export function App() {
         {/* 顶部状态栏 */}
         <header className="z-40 shrink-0 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
           <div className="flex items-center gap-2 px-3 py-1.5 sm:gap-3 sm:px-6 sm:py-2.5">
-            <p className="text-sm font-semibold md:hidden">研发中心</p>
+            <span className="flex min-w-0 items-center gap-2 md:hidden">
+              <SiteLogo url={logoUrl} size={24} />
+              <span className="truncate text-sm font-semibold">{siteName}</span>
+            </span>
             <p className="hidden text-sm font-medium md:block">
               {NAV.find((n) => n.id === page)?.label}
             </p>
@@ -123,11 +151,11 @@ export function App() {
               （大厅场景销毁、相机重置、群聊草稿/弹窗丢失），
               下一次轮询成功又重新挂载，看起来就像整页刷新。 */}
           {!data && bootstrap.isPending ? (
-            <p className="p-8 text-center text-[var(--dim)]">正在打开研发中心…</p>
+            <p className="p-8 text-center text-[var(--dim)]">正在打开{siteName}…</p>
           ) : !data && bootstrap.isError ? (
             <p className="p-8 text-center text-[var(--bad)]">加载失败，刷新页面试试。</p>
           ) : page === "hall" ? (
-            <HallPage go={go} fallbackRoles={data?.roles ?? []} />
+            <HallPage go={go} fallbackRoles={data?.roles ?? []} siteName={siteName} />
           ) : page === "chat" ? (
             <ChatPage roles={data?.roles ?? []} go={go} />
           ) : page === "tasks" ? (
@@ -139,7 +167,7 @@ export function App() {
           ) : page === "logs" ? (
             <LogsPage />
           ) : (
-            <SettingsPage autoDispatch={data?.autoDispatch ?? true} />
+            <SettingsPage autoDispatch={data?.autoDispatch ?? true} siteName={siteName} siteLogoVersion={siteLogoVersion} logoUrl={logoUrl} />
           )}
         </main>
       </div>
@@ -196,7 +224,7 @@ function useStableMeetingRoles(roles: Role[]): Role[] {
       ? r : { ...r, inMeeting: stableIds.has(r.id) });
 }
 
-function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackRoles: Role[] }) {
+function HallPage({ go, fallbackRoles, siteName }: { go: (page: string) => void; fallbackRoles: Role[]; siteName: string }) {
   const hall = useQuery({
     queryKey: ["hall"],
     queryFn: () => api.getHall({}),
@@ -231,7 +259,7 @@ function HallPage({ go, fallbackRoles }: { go: (page: string) => void; fallbackR
   return (
     <div className="mx-auto w-full max-w-6xl p-4 sm:p-6">
       <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm">
-        <HallCanvas roles={roles} selectedId={explicitSelectedId} onSelect={setSelectedId} teaRoleId={teaRoleId} />
+        <HallCanvas roles={roles} selectedId={explicitSelectedId} onSelect={setSelectedId} teaRoleId={teaRoleId} siteName={siteName} />
       </div>
       <div className="mt-4 grid gap-4 lg:grid-cols-5">
         <section aria-label="角色详情" className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 lg:col-span-2">
