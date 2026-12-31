@@ -8,7 +8,7 @@ AegisForge 是 Muse 的 TypeScript Space：研发经理（Muse 后台 Agent）�
 |---|---|
 | 派活、评审、权限、唤醒、附件解析等全部服务端逻辑 | `server/src/actions.ts`（核心文件，约 3500 行；每个 action 有一句话 `description`） |
 | 数据结构 | `server/src/schema.ts` + `drizzle/*.sql` 迁移 |
-| 大厅渲染、走位、避让 | `client/src/hall2d.tsx`、`hall-layout.ts`、`hall-state.ts`、`tea.ts` |
+| 大厅渲染、走位、避让 | `client/src/hall2d.tsx`、`hall-layout.ts`、`hall-state.ts`、`idle-activity.ts` |
 | 动物形象 | `client/src/character-draw.ts`（cow / frog / kangaroo / hippo，Canvas 手绘） |
 | 群聊（排序/置顶/附件/审批卡/克隆仓库/删群删目录） | `client/src/chat.tsx` |
 | 顶部吐司（全空间操作反馈） | `client/src/toast.tsx`（`toast.success/error/info`，App 根部挂载一次） |

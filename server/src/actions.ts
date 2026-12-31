@@ -301,6 +301,21 @@ async function managerRole(ctx: Ctx) {
   return m ?? null;
 }
 
+// 评审/决策收尾回经理办公室：经理做完评审决定（通过/返工/失败）、
+// 权限决策或汇总后，状态自动从评审区切回经理办公室（working=在
+// 办公室工位处理后续，agentFinish 再转 idle 刷手机待命），不停留
+// 在评审区或休息角。只从 reviewing/waiting_approval/done 切，
+// 思考/开会分派中不打断会议；还有其他待评审交付时调用方先判断。
+async function managerBackToOffice(
+  ctx: Ctx, note: string, taskId: number | null = null,
+  status: "working" | "idle" = "working",
+) {
+  const manager = await managerRole(ctx);
+  if (!manager) return;
+  if (!["reviewing", "waiting_approval", "done"].includes(manager.presenceStatus)) return;
+  await setPresence(ctx, manager.id, status, note, taskId);
+}
+
 function modelLabelOf(r: { modelProviderId: string; modelId: string; modelVariant: string }): string {
   if (!r.modelId) return "";
   const base = r.modelProviderId ? `${r.modelProviderId}/${r.modelId}` : r.modelId;
@@ -1722,7 +1737,7 @@ async function replyPermissionCore(
     { method: "POST", body: { decision }, timeoutMs: 30000 });
   const label = decision === "once" ? "已允许一次"
     : decision === "always" ? "已总是允许" : "已拒绝";
-  const who = decidedBy === "owner" ? "所有者审批"
+  const who = decidedBy === "owner" ? "用户 审批"
     : decidedBy === "manager" ? "经理决策" : "经理策略自动决策";
   card.decision = decision;
   card.decidedBy = decidedBy;
@@ -2144,7 +2159,7 @@ async function interruptSession(ctx: Ctx, task: TaskRow): Promise<boolean> {
 
 
 // ---------- 经理唤醒发件箱 + 卡死自愈 ----------
-// 背景（2026-12-30 学习群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
+// 背景（2026-12-30 项目群卡死）：任务交付后唤醒经理曾被「经理正在派活等待」
 // 标记吞掉，经理回合又恰好结束，queued 的评审汇总任务便永远没人推进，
 // presence 还停在「等待评审」数小时。现在完成事件与经理在场彻底解耦：
 // 唤醒先落发件箱（dedupe_key 唯一，同一轮交付只唤醒一次，新一轮交付
@@ -2486,15 +2501,22 @@ async function healStuckWork(ctx: Ctx) {
     }
   }
 
-  // 5) presence 与任务状态不一致：经理长时间停在等待已了结任务 → 纠正
+  // 5) presence 与任务状态不一致：经理长时间停在等待已了结任务 → 纠正。
+  // 评审收尾单独快纠正：评审决定已做完（没有待评审/失败待决策/经理
+  // 排队任务）却还停在 reviewing/done 超过 3 分钟，直接回办公室待命；
+  // 返工任务还在跑不构成留在评审区的理由（旧逻辑被 anyActive 挡住，
+  // 经理会在评审区站到返工结束）。
+  const managerReviewish = manager != null &&
+    ["reviewing", "done"].includes(manager.presenceStatus);
   if (manager && manager.presenceStatus !== "idle" &&
-      nowMs - manager.updatedAt.getTime() > 10 * 60 * 1000) {
+      nowMs - manager.updatedAt.getTime() >
+        (managerReviewish ? 3 * 60 * 1000 : 10 * 60 * 1000)) {
     const current = tasks.find((t) => t.id === manager.currentTaskId);
     const anyActive = tasks.some((t) =>
       ["pending_analysis", "decomposed", "queued", "parsing", "running", "rework", "review"].includes(t.status));
     const currentSettled = !current ||
       ["acceptance", "done", "failed", "stopped"].includes(current.status);
-    if (!anyActive || currentSettled) {
+    if (managerReviewish || !anyActive || currentSettled) {
       const hasActionable = tasks.some((t) =>
         t.status === "review" || t.status === "failed" ||
         (["queued", "pending_analysis", "decomposed"].includes(t.status) &&
@@ -2564,7 +2586,7 @@ async function spawnManager(
     "",
     "请用 artifact.invoke_action 工具调用本空间（slug 填 yan-fa-zhong-xin）的动作来工作，不要只在聊天里回复。可用动作：",
     "- agentGetContext {groupId}：读群目标、群工作目录、成员角色（含服务器/模型绑定与专长）、最近消息、附件特征包、现有任务。先调用它。",
-    "- agentSetPresence {status, note, taskId?}：更新你在大厅的状态（thinking/parsing/meeting/reviewing/waiting_approval/working/idle/error）。开始工作先设 thinking，结束设 idle。thinking/meeting 期间本群待命成员会自动到会议区围桌开会（正在执行的成员留在工位），离开这两个状态会议结束、全员回位。",
+    "- agentSetPresence {status, note, taskId?}：更新你在大厅的状态（thinking/parsing/meeting/reviewing/waiting_approval/working/idle/error）。开始工作先设 thinking，结束设 idle。thinking/meeting 期间本群待命成员会自动到会议区围桌开会（正在执行的成员留在工位），离开这两个状态会议结束、全员回位。reviewing 只在评审进行中用：评审决定做完系统会自动把你切回经理办公室（working），还要评审下一项再重新设 reviewing，不要评审完还停在评审区。",
     "- analyzeAttachment {attachmentId}：附件特征未解析时调用（图片/视频帧由服务端解析）。",
     "- agentPostMessage {groupId, content}：以经理身份在群里发言（先发一句接单与拆解思路）。",
     "- agentCreateTasks {groupId, tasks:[{title, description, assigneeRoleId, priority, idempotencyKey}]}：拆子任务并指派给群内角色；idempotencyKey 用 groupId+需求要点+子任务名拼唯一串，防重复派活。指派给自己的任务 assigneeRoleId 填你的角色 id。任务说明里写清验收标准，角色在 OpenCode 里按它交付。",
@@ -2577,7 +2599,7 @@ async function spawnManager(
       ? ["- agentReplyPermission {messageId, decision, reason}：本群全自动，OpenCode 权限请求由你决策（审批卡消息 id 在唤醒原因/群消息里）。任务/工作目录内常规操作批准 once，同类安全重复才 always；任务明确授权的目录外操作按授权批准；破坏性命令、读密钥、提权、目录外删除、数据外传一律 reject 并写清理由；拿不准且不可逆的 reject 该次让角色换安全做法，不要转交 用户。服务端有红线策略兜底，拟批准危险操作会被改判拒绝。"]
       : []),
     "- agentSaveFeature {attachmentId, summary, featureJson}：补充/纠正附件特征卡（如音频转写要点）。",
-    "- agentFinish {groupId, summary}：全部完成后发交付汇总并把状态设回 idle。",
+    "- agentFinish {groupId, summary}：全部完成后发交付汇总并把状态设回 idle（回经理办公室待命）。",
     "",
     "工作要求：",
     "1. 先读上下文和附件特征包；特征包里的不确定项要向 用户 说明，不要当事实分派。",
@@ -3826,6 +3848,8 @@ export const Actions = {
           };
         }
         if (task.assigneeRoleId) await setPresence(ctx, task.assigneeRoleId, "done", `已验收：${task.title}`);
+        // 经理若在评审区等这次验收，验收后回经理办公室（后续汇总唤醒会再拉起）
+        await managerBackToOffice(ctx, "在工位待命", null, "idle");
         await db.insert(schema.messages).values({
           groupId: task.groupId, senderType: "system", senderName: "系统", kind: "system", taskId: task.id,
           content: `任务「${task.title}」已通过验收。`,
@@ -3944,6 +3968,8 @@ export const Actions = {
         return { ok: true, message: "这个权限请求已经处理过了。" };
       }
       const label = await replyPermissionCore(ctx, msg, card, args.decision, "owner", "");
+      // 经理若在评审区等这次审批，批完回经理办公室待命
+      await managerBackToOffice(ctx, "在工位待命", null, "idle");
       return { ok: true, message: `${label}，${card.roleName} 会继续执行。` };
     },
   }),
@@ -3987,6 +4013,7 @@ export const Actions = {
         reason = `${args.reason}（策略未确认可长期放行，降为允许一次）`;
       }
       const label = await replyPermissionCore(ctx, msg, card, decision, "manager", reason);
+      await managerBackToOffice(ctx, "权限已决策，回经理办公室处理后续", card.taskId);
       return {
         ok: true, decision,
         message: `${label}（经理决策）。${decision === "reject" ? "请让角色调整方案继续或明确报失败，最终汇总列出被拒项。" : `${card.roleName} 会继续执行。`}`,
@@ -4043,6 +4070,7 @@ export const Actions = {
       return { ok: true };
     },
   }),
+
   saveSiteName: defineAction({
     description: "保存网站名称（系统设置「站点外观」）：侧边栏、顶部状态栏与浏览器标签标题同步更新。",
     request: z.object({ siteName: z.string().trim().min(1, "网站名称不能为空。").max(30) }),
@@ -4327,6 +4355,8 @@ export const Actions = {
             kind: "task_step", groupId: task.groupId, taskId: task.id, status: "rework_exhausted",
             message: `任务「${task.title}」返工已达两轮上限，停在待评审并 @用户 决策`,
           });
+          // 评审决定已做完（交 用户 决策）：经理回办公室，不留在评审区
+          await managerBackToOffice(ctx, "评审完成，返工上限已交 用户 决策，回经理办公室", task.id);
           invalidateLive(ctx);
           return {
             ok: false, status: "review",
@@ -4345,12 +4375,38 @@ export const Actions = {
         result: args.result || task.result,
         updatedAt: new Date(),
       }).where(eq(schema.tasks.id, task.id));
+      const manager = await managerRole(ctx);
+      const assigneeIsManager = manager != null && task.assigneeRoleId === manager.id;
       if (task.assigneeRoleId) {
-        const presence = effectiveStatus === "acceptance" || effectiveStatus === "done" ? "done"
+        // 经理自有任务（评审汇总等）收尾不去休息角：回经理办公室
+        // 处理后续（working），agentFinish 再转 idle 待命。
+        const presence = assigneeIsManager
+          ? (effectiveStatus === "failed" ? "error"
+            : ["acceptance", "done", "rework"].includes(effectiveStatus) ? "working" : "idle")
+          : effectiveStatus === "acceptance" || effectiveStatus === "done" ? "done"
           : effectiveStatus === "rework" ? "working"
           : effectiveStatus === "failed" ? "error" : "idle";
         await setPresence(ctx, task.assigneeRoleId, presence as (typeof PRESENCE)[number],
-          autoAccepted ? `已自动验收：${task.title}` : (args.note || task.title), task.id);
+          assigneeIsManager && presence === "working"
+            ? `评审/汇总完成，回经理办公室处理后续`
+            : autoAccepted ? `已自动验收：${task.title}` : (args.note || task.title), task.id);
+      }
+      // 评审决定做完（通过/返工/失败）且没有其他待评审交付：
+      // 经理自动回经理办公室，不停留在评审区。还有下一项待评审时
+      // 留在评审区继续评审（状态文案更新为继续评审）。
+      if (!assigneeIsManager &&
+          ["acceptance", "done", "rework", "failed"].includes(effectiveStatus)) {
+        const othersInReview = await db.select({ id: schema.tasks.id })
+          .from(schema.tasks)
+          .where(and(eq(schema.tasks.status, "review"),
+            ne(schema.tasks.id, task.id)));
+        if (othersInReview.length === 0) {
+          await managerBackToOffice(ctx,
+            `评审完成：${task.title}，回经理办公室`, task.id);
+        } else if (manager?.presenceStatus === "reviewing") {
+          await setPresence(ctx, manager.id, "reviewing",
+            `继续评审下一项交付（还有 ${othersInReview.length} 项待评审）`, task.id);
+        }
       }
       if (autoAccepted) {
         await db.insert(schema.messages).values({

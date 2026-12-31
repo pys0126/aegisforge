@@ -5,7 +5,9 @@ import {
 import { animalKindOf, drawAnimal } from "./character-draw";
 import {
   FLOOR_D, FLOOR_W, TEA_CENTER, TEA_STOOL_ANGLES,
-  assignmentFor, deskPos, meetingChairSlots, zoneKey, type Slot,
+  assignmentFor, deskPos, effectiveIdleActivity, idleActivityLabel,
+  meetingChairSlots, zoneKey,
+  type IdleAssignment, type Slot,
 } from "./hall-layout";
 import {
   SCENE_SNAPSHOT_FRESH_MS, loadHallSnapshot, saveHallScene,
@@ -14,8 +16,8 @@ import {
 // CPU 2.5D 办公大厅（唯一大厅，已去掉 WebGL 3D）：Canvas 2D 等距投影
 // 绘制，不依赖 WebGL，普通手机 CPU 可跑。经理玻璃办公室、工位、会议桌、
 // 资料书架、评审白板、休息角、茶水角、服务器柜、绿植齐全；四种动物
-// 形象程序化绘制；待命刷手机、执行干活、解析/开会/评审/休息/茶水角
-// 轮换喝茶/出错提示齐全。零穿模：槽位间距留足、溢出排队、移动中
+// 形象程序化绘制；空闲随机活动（刷手机/喝茶/看书/休息）、执行干活、解析/开会/
+// 评审/出错提示齐全。零穿模：槽位间距留足、溢出排队、移动中
 // 角色间分离避让，家具与角色按深度遮挡排序，名牌碰撞避让。
 // 性能：静态层（地板/地毯/墙/窗/白板）离屏缓存，动态层只画家具与角色；
 // DPR 上限 1.75，非交互时约 30fps，页面不可见/滚出视口时暂停。
@@ -705,8 +707,48 @@ function drawCharacter(
         g.stroke();
       }
     }
+  } else if (pose === "standRead") {
+    // 双手捧书：书脊在下、两页展开，周期性翻页（右页掀起）
+    const bx = X(0), by = Y(0.92);
+    g.save();
+    g.translate(bx, by);
+    g.rotate(-0.04 * flip);
+    g.fillStyle = "#7a4a3a";
+    roundRectPath(g, -s * 0.27, -s * 0.19, s * 0.54, s * 0.38, s * 0.035);
+    g.fill();
+    g.fillStyle = "#f4ecd8";
+    roundRectPath(g, -s * 0.245, -s * 0.165, s * 0.235, s * 0.33, s * 0.025);
+    g.fill();
+    roundRectPath(g, s * 0.01, -s * 0.165, s * 0.235, s * 0.33, s * 0.025);
+    g.fill();
+    g.strokeStyle = "rgba(120,100,70,0.55)";
+    g.lineWidth = Math.max(1.2, s * 0.022);
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 3; i++) {
+        g.beginPath();
+        g.moveTo(side * s * 0.045, -s * 0.09 + i * s * 0.09);
+        g.lineTo(side * s * 0.2, -s * 0.09 + i * s * 0.09);
+        g.stroke();
+      }
+    }
+    if (!reduced) {
+      const flipCycle = (t * 0.16 + sp.phase * 0.31) % 1;
+      if (flipCycle > 0.86) {
+        const k = (flipCycle - 0.86) / 0.14;
+        const px = Math.cos(k * Math.PI) * s * 0.235;
+        g.fillStyle = "rgba(244,236,216,0.92)";
+        g.beginPath();
+        g.moveTo(0, -s * 0.165);
+        g.quadraticCurveTo(px * 0.6, -s * 0.24, px, -s * 0.15);
+        g.lineTo(px, s * 0.16);
+        g.quadraticCurveTo(px * 0.6, s * 0.1, 0, s * 0.165);
+        g.closePath();
+        g.fill();
+      }
+    }
+    g.restore();
   } else if (pose === "standParse") {
-    const bx = X(-0.36), by = Y(0.8);
+    const bx = X(-0.54), by = Y(0.76);
     g.save();
     g.translate(bx, by);
     g.rotate(0.16 * flip);
@@ -718,7 +760,7 @@ function drawCharacter(
     g.fillRect(-s * 0.12, -s * 0.05, s * 0.18, s * 0.05);
     g.restore();
   } else if (pose === "standReview") {
-    const bx = X(-0.36), by = Y(0.78);
+    const bx = X(-0.54), by = Y(0.74);
     g.save();
     g.translate(bx, by);
     g.rotate(-0.1 * flip);
@@ -767,10 +809,11 @@ interface Hall2DApi {
 }
 
 export function HallCanvas({
-  roles, selectedId, onSelect, teaRoleId, notice, siteName = "研发中心",
+  roles, selectedId, onSelect, idleAssignments, notice, siteName = "研发中心",
 }: {
   roles: Role[]; selectedId: number | null;
-  onSelect: (id: number | null) => void; teaRoleId: number | null;
+  onSelect: (id: number | null) => void;
+  idleAssignments: ReadonlyMap<number, IdleAssignment>;
   notice?: string; siteName?: string;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -782,8 +825,8 @@ export function HallCanvas({
   rolesRef.current = roles;
   const selectedRef = useRef(selectedId);
   selectedRef.current = selectedId;
-  const teaRef = useRef(teaRoleId);
-  teaRef.current = teaRoleId;
+  const idleRef = useRef(idleAssignments);
+  idleRef.current = idleAssignments;
   const siteNameRef = useRef(siteName);
   siteNameRef.current = siteName;
   const onSelectRef = useRef(onSelect);
@@ -799,6 +842,8 @@ export function HallCanvas({
   const busy = roles.filter((r) =>
     ["parsing", "thinking", "working", "meeting", "reviewing", "waiting_approval"].includes(r.presenceStatus)).length;
   const justDone = roles.some((r) => r.presenceStatus === "done" && !r.inMeeting);
+  const idleWanderers = roles.filter((r) =>
+    (effectiveIdleActivity(r, roles, idleAssignments) ?? "phone") !== "phone");
   const attendees = roles.filter((r) => r.inMeeting);
   const meetingGroupName = attendees.find((r) => r.meetingGroupName)?.meetingGroupName;
 
@@ -1094,7 +1139,6 @@ export function HallCanvas({
       );
 
       const list = rolesRef.current;
-      const teaId = teaRef.current;
       const deskCount = Math.max(6, list.filter((r) => !r.isManager).length);
       const ents: { depth: number; draw: () => void }[] = [];
       const add = (depth: number, draw: () => void) => ents.push({ depth, draw });
@@ -1124,8 +1168,10 @@ export function HallCanvas({
       for (let i = 0; i < deskCount; i++) {
         const d = deskPos(i);
         const role = nonManagers[i];
-        const occupied = !!role && role.id !== teaId && !role.inMeeting &&
-          zoneKey(role.presenceStatus) === "desk" && role.presenceStatus !== "error";
+        const occupied = !!role && !role.inMeeting &&
+          zoneKey(role.presenceStatus) === "desk" && role.presenceStatus !== "error" &&
+          !(role.presenceStatus === "idle" &&
+            (effectiveIdleActivity(role, list, idleRef.current) ?? "phone") !== "phone");
         add(d.x + d.z - 1.13, () => drawChair(g, P, s, d.x, d.z - 0.78, 0));
         add(d.x + d.z, () => drawDeskUnit(g, P, s, i, occupied));
       }
@@ -1507,7 +1553,7 @@ export function HallCanvas({
     const seen = new Set<number>();
     for (const role of roles) {
       seen.add(role.id);
-      const { slot, poseKind } = assignmentFor(role, roles, teaRoleId);
+      const { slot, poseKind } = assignmentFor(role, roles, idleAssignments);
       let sp = spritesRef.current.get(role.id);
       if (!sp) {
         const saved = savedById.get(role.id);
@@ -1557,7 +1603,7 @@ export function HallCanvas({
     for (const id of [...spritesRef.current.keys()]) {
       if (!seen.has(id)) spritesRef.current.delete(id);
     }
-  }, [roles, teaRoleId]);
+  }, [roles, idleAssignments]);
 
   // 选中驱动视角：选中聚焦跟随，取消回全景（巡查取消选中时跳过回全景）
   const prevSelectedRef = useRef<number | null>(null);
@@ -1632,9 +1678,8 @@ export function HallCanvas({
                   <span className="mt-0.5 line-clamp-2 h-[30px] text-[11px] leading-snug text-[#c9d4df]">
                     {role.inMeeting && !role.isManager
                       ? `在会议区开会${role.meetingGroupName ? `（${role.meetingGroupName}）` : ""}`
-                      : teaRoleId === role.id
-                        ? "在茶水角喝茶（久待命轮换）"
-                        : role.presenceNote || PRESENCE_LABEL[role.presenceStatus] || role.presenceStatus}
+                      : idleActivityLabel(role, roles, idleAssignments)
+                        ?? (role.presenceNote || PRESENCE_LABEL[role.presenceStatus] || role.presenceStatus)}
                   </span>
                 </>
               ) : (
@@ -1656,7 +1701,7 @@ export function HallCanvas({
         <p className="text-[11px] leading-snug text-[#c9d4df] sm:text-xs">
           {attendees.length > 1
             ? `${meetingGroupName ? `「${meetingGroupName}」` : ""}开会中 · ${attendees.length} 位角色在会议区`
-            : busy ? `${busy} 位角色正在忙碌` : justDone ? "本轮已完成，角色在休息角" : teaRoleId != null ? `${roles.find((r) => r.id === teaRoleId)?.name ?? "一位角色"} 在茶水角喝茶，其余待命` : "全员待命"}<span className="hidden sm:inline">{attendees.length > 1 || busy || justDone || teaRoleId != null ? "" : "，发一条需求就能开工"}</span>
+            : busy ? `${busy} 位角色正在忙碌` : justDone ? "本轮已完成，角色在休息角" : idleWanderers.length ? `空闲中：${idleWanderers.slice(0, 3).map((r) => `${r.name}${idleActivityLabel(r, roles, idleAssignments) ?? ""}`).join("、")}${idleWanderers.length > 3 ? ` 等 ${idleWanderers.length} 人` : ""}` : "全员待命"}<span className="hidden sm:inline">{attendees.length > 1 || busy || justDone || idleWanderers.length ? "" : "，发一条需求就能开工"}</span>
         </p>
         {notice && (
           <p className="mt-0.5 text-[11px] leading-snug text-[var(--accent)]">{notice}</p>

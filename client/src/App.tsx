@@ -6,7 +6,8 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { HallCanvas } from "./hall";
-import { useTeaRotation } from "./tea";
+import { useIdleActivities } from "./idle-activity";
+import { idleActivityLabel } from "./hall-layout";
 import { loadHallSnapshot, saveHallSelected } from "./hall-state";
 import { ChatPage } from "./chat";
 import { LogsPage, RolesPage, ServersPage, SettingsPage, TasksPage } from "./admin";
@@ -253,13 +254,13 @@ function HallPage({ go, fallbackRoles, siteName }: { go: (page: string) => void;
   const explicitSelectedId = roles.some((r) => r.id === selectedId) ? selectedId : null;
   const selected: Role | undefined =
     roles.find((r) => r.id === explicitSelectedId) ?? roles.find((r) => r.isManager) ?? roles[0];
-  // 久待命轮换喝茶的人选（纯表现层）
-  const teaRoleId = useTeaRotation(roles);
+  // 空闲活动（纯表现层）：随机去刷手机/喝茶/看书/休息，错开节奏
+  const idleAssignments = useIdleActivities(roles);
 
   return (
     <div className="mx-auto w-full max-w-6xl p-4 sm:p-6">
       <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm">
-        <HallCanvas roles={roles} selectedId={explicitSelectedId} onSelect={setSelectedId} teaRoleId={teaRoleId} siteName={siteName} />
+        <HallCanvas roles={roles} selectedId={explicitSelectedId} onSelect={setSelectedId} idleAssignments={idleAssignments} siteName={siteName} />
       </div>
       <div className="mt-4 grid gap-4 lg:grid-cols-5">
         <section aria-label="角色详情" className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 lg:col-span-2">
@@ -282,7 +283,8 @@ function HallPage({ go, fallbackRoles, siteName }: { go: (page: string) => void;
                   {/* 预留两行高度：动态文案变长变短时卡片不上下跳 */}
                   <dd className="min-h-10">{selected.inMeeting && !selected.isManager
                     ? `在会议区开会${selected.meetingGroupName ? `（${selected.meetingGroupName}）` : ""}`
-                    : teaRoleId === selected.id ? "在茶水角喝茶（久待命轮换）" : selected.presenceNote || "在工位待命"}</dd>
+                    : idleActivityLabel(selected, roles, idleAssignments)
+                      ?? (selected.presenceNote || "在工位待命")}</dd>
                 </div>
                 <div className="flex gap-2">
                   <dt className="w-20 shrink-0 text-[var(--dim)]">当前任务</dt>

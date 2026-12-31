@@ -17,7 +17,7 @@ export interface AnimalDrawOpts {
   s: number; // 每单位像素
   flip?: number; // 1 / -1
   backView?: boolean;
-  pose?: string; // walk/sitPhone/sitWork/sitMeeting/sitListen/sitTea/sitRest/standParse/standReview/standError/stand/preview
+  pose?: string; // walk/sitPhone/sitWork/sitMeeting/sitListen/sitTea/sitRest/standParse/standReview/standRead/standError/stand/preview
   sitBlend?: number; // 0 站 1 坐
   walkCycle?: number;
   t?: number;
@@ -279,10 +279,19 @@ function armTargets(c: Ctx2, shoulderY: number): [[number, number], [number, num
       if (kind === "hippo") return [[-0.46, 0.66], [0.4, 1.08], true]; // 一手贴脸（原图）
       if (kind === "kangaroo") return [[-0.3, 0.72], [0.3, 0.72], true];
       return [[-0.5, 0.62], [0.5, 0.62], false];
+    case "standRead": {
+      // 双手捧书在胸前（书本道具在 hall2d 叠加，翻页时右手轻抬）
+      const flipCycle = reduced ? 0 : (t * 0.16 + phase * 0.31) % 1;
+      const lift = flipCycle > 0.86
+        ? Math.sin(((flipCycle - 0.86) / 0.14) * Math.PI) * 0.07 : 0;
+      return [[-0.21, 0.84], [0.21 + lift * 0.4, 0.84 + lift], true];
+    }
     case "standParse":
     case "standReview": {
+      // 一手指向白板/书架，另一手把剪贴板/书拿在身体侧面，
+      // 不遮肚皮主体（青蛙奶白大肚皮、袋鼠奶黄肚皮完整露出）
       const point = reduced ? 0 : Math.sin(t * 1.25 + phase) * 0.05;
-      return [[-0.32, 0.74], [0.54, 1.44 + point], true];
+      return [[-0.52, 0.72], [0.54, 1.44 + point], true];
     }
     case "standError": {
       const flap = reduced ? 0 : Math.sin(t * 9 + phase) * 0.08;
@@ -421,63 +430,81 @@ function drawCow(c: Ctx2, scarf: string, manager: boolean): AnimalDrawResult {
 }
 
 // ---------- 青蛙 ----------
+// 按参考图：梨形一体黄身（下宽上窄、头身不分）、正面奶白色大椭圆
+// 肚皮、头顶两侧绿色圆环大眼（白底黑瞳带高光）、一条小嘴线、
+// 橄榄灰色长指手掌与长脚趾。无腮红、无围巾横带（青蛙没脖子，
+// 围巾椭圆压在脸上像红嘴唇，旧版正是这个毛病）；经理只加小领带。
+// 背面（会议桌南侧等）不画眼睛/肚皮/嘴，只留梨形黄身与手脚。
 function drawFrog(c: Ctx2, scarf: string, manager: boolean): AnimalDrawResult {
   const { g, pal, sit, back, blink, closed, headYaw, headDy, pose } = c;
+  void scarf;
   // 盘腿只用于预览（原图姿势）；大厅休息角坐沙发，腿垂下不穿沙发
   const crossed = pose === "preview";
   const squash = lerp(1, 0.94, sit);
-  const topY = 1.72 * squash + headDy;
-  if (!crossed) drawLegs(c, 0.34, bodyGrad(g, "frog", 0, 0.4, 0.55), false);
-  drawArms(c, 0.98 * squash, 0.4, false);
-  // 梨形一体身（头身不分）
+  const topY = 1.78 * squash + headDy;
+  if (!crossed) drawLegs(c, 0.36, bodyGrad(g, "frog", 0, 0.4, 0.55), false);
+  drawArms(c, 1.0 * squash, 0.42, false);
+  // 梨形一体身（头身不分，下半明显更宽，底部抬到脚踝上方露脚趾）
   const body = cachedPath("frog-body", (p) => {
-    p.moveTo(0, 0.86);
-    p.bezierCurveTo(0.3, 0.86, 0.4, 0.62, 0.47, 0.3);
-    p.bezierCurveTo(0.55, -0.05, 0.56, -0.45, 0.44, -0.68);
-    p.bezierCurveTo(0.34, -0.86, 0.16, -0.9, 0, -0.9);
-    p.bezierCurveTo(-0.16, -0.9, -0.34, -0.86, -0.44, -0.68);
-    p.bezierCurveTo(-0.56, -0.45, -0.55, -0.05, -0.47, 0.3);
-    p.bezierCurveTo(-0.4, 0.62, -0.3, 0.86, 0, 0.86);
+    p.moveTo(0, 0.84);
+    p.bezierCurveTo(0.28, 0.84, 0.38, 0.6, 0.46, 0.28);
+    p.bezierCurveTo(0.57, -0.08, 0.58, -0.46, 0.45, -0.68);
+    p.bezierCurveTo(0.35, -0.84, 0.17, -0.88, 0, -0.88);
+    p.bezierCurveTo(-0.17, -0.88, -0.35, -0.84, -0.45, -0.68);
+    p.bezierCurveTo(-0.58, -0.46, -0.57, -0.08, -0.46, 0.28);
+    p.bezierCurveTo(-0.38, 0.6, -0.28, 0.84, 0, 0.84);
     p.closePath();
   });
   g.save();
-  g.translate(headYaw * 0.4, 0.9 * squash + headDy * 0.5);
+  g.translate(headYaw * 0.4, 0.97 * squash + headDy * 0.5);
   g.scale(1, squash);
-  g.fillStyle = bodyGrad(g, "frog", 0, 0.95, 0.85);
+  g.fillStyle = bodyGrad(g, "frog", 0, 0.98, 0.88);
   g.fill(body);
   g.restore();
-  ell(g, -0.16 + headYaw * 0.4, 1.42 * squash, 0.18, 0.24, "rgba(255,248,200,0.45)");
-  if (crossed) drawLegs(c, 0.34, bodyGrad(g, "frog", 0, 0.35, 0.55), true);
+  // 柔和高光（贴左上轮廓，不在脸中间形成色块）
+  ell(g, -0.24 + headYaw * 0.4, 1.5 * squash, 0.11, 0.2, "rgba(255,248,200,0.35)", 0.35);
+  if (crossed) drawLegs(c, 0.36, bodyGrad(g, "frog", 0, 0.35, 0.55), true);
   if (!back) {
-    // 奶白大肚皮
-    ell(g, 0, 0.58 * squash + 0.02, 0.42, 0.46 * squash,
-      flatGrad(g, "frog-belly", 0, 0.65, 0.5, "#fffdf2", pal.belly, "#f2ddae"));
+    // 奶白大肚皮：正面大椭圆，占身体下半主体，道具不遮挡
+    ell(g, 0, 0.6 * squash + 0.03, 0.43, 0.45 * squash,
+      flatGrad(g, "frog-belly", 0, 0.66, 0.52, "#fffdf2", pal.belly, "#f0d9a4"));
+    ell(g, -0.13, 0.78 * squash, 0.18, 0.2, "rgba(255,255,248,0.5)");
   }
-  drawArms(c, 0.98 * squash, 0.4, true);
-  drawScarf(c, 1.13 * squash, 0.46, scarf, manager);
-  // 头顶绿环大眼
-  const eyeY = topY - 0.16;
-  for (const side of [-1, 1]) {
-    const ex = headYaw + side * 0.23;
-    ell(g, ex, eyeY, 0.135, 0.135,
-      flatGrad(g, "frog-eye", 0, 1.6, 0.3, "#8fd694", "#5fb56a", "#3f9150"));
-    if (!back) {
+  drawArms(c, 1.0 * squash, 0.42, true);
+  if (manager && !back) {
+    // 经理小领带：系在嘴线下方、肚皮上沿，只占中线一小条
+    const ty = 1.24 * squash;
+    g.fillStyle = "#8a2f1d";
+    g.beginPath();
+    g.moveTo(-0.05, ty);
+    g.lineTo(0.05, ty);
+    g.lineTo(0.032, ty - 0.2);
+    g.lineTo(0, ty - 0.26);
+    g.lineTo(-0.032, ty - 0.2);
+    g.closePath();
+    g.fill();
+    ell(g, 0, ty + 0.01, 0.045, 0.035, "#a03a24");
+  }
+  // 头顶两侧绿环大眼（白底黑瞳）；背面不画，免得后脑勺长眼睛
+  const eyeY = topY - 0.17;
+  if (!back) {
+    for (const side of [-1, 1]) {
+      const ex = headYaw + side * 0.24;
+      ell(g, ex, eyeY, 0.14, 0.14,
+        flatGrad(g, "frog-eye", 0, 1.62, 0.3, "#93da9b", "#5fb56a", "#3c8a4c"));
       if (blink || closed) {
-        ell(g, ex, eyeY, 0.07, 0.018, "#20301f");
+        ell(g, ex, eyeY, 0.075, 0.018, "#20301f");
       } else {
-        ell(g, ex, eyeY, 0.075, 0.075, "#16240f");
-        ell(g, ex - 0.022, eyeY + 0.026, 0.02, 0.02, "#ffffff");
+        ell(g, ex, eyeY, 0.098, 0.098, "#fdfef8");
+        ell(g, ex, eyeY, 0.068, 0.068, "#16240f");
+        ell(g, ex - 0.024, eyeY + 0.028, 0.021, 0.021, "#ffffff");
       }
     }
+    // 小嘴线：一条细线，宽度约两眼间距（原图），不是红唇
+    line(g, [[headYaw - 0.13, eyeY - 0.19], [headYaw, eyeY - 0.205], [headYaw + 0.13, eyeY - 0.19]],
+      0.022, "#7a6a2e");
   }
-  if (!back) {
-    // 小嘴线 + 腮红
-    line(g, [[headYaw - 0.09, eyeY - 0.17], [headYaw, eyeY - 0.185], [headYaw + 0.09, eyeY - 0.17]],
-      0.02, "#8a7a3a");
-    ell(g, headYaw - 0.31, eyeY - 0.2, 0.065, 0.04, "rgba(242,164,155,0.5)");
-    ell(g, headYaw + 0.31, eyeY - 0.2, 0.065, 0.04, "rgba(242,164,155,0.5)");
-  }
-  return { headTop: topY + 0.06, headRx: 0.42, headCy: eyeY };
+  return { headTop: topY + 0.05, headRx: 0.44, headCy: eyeY };
 }
 
 // ---------- 袋鼠 ----------
@@ -641,9 +668,6 @@ function drawHippo(c: Ctx2, scarf: string, manager: boolean): AnimalDrawResult {
     g.bezierCurveTo(hx + 0.02, my - 0.015, hx - 0.02, my - 0.015, hx - 0.045, my + 0.005);
     g.closePath();
     g.fill();
-  } else {
-    // 背面橙口鼻下缘仍可见一圈
-    ell(g, hx, headCy - 0.3, 0.4, 0.14, "#e67e22");
   }
   // 头顶小橙子（绿梗+叶）
   const bounce = pose === "walk" && !reduced ? Math.abs(Math.sin(c.walkSwing * 4 - 0.9)) * 0.03 : 0;

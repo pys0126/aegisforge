@@ -1,6 +1,6 @@
 // 大厅场景状态保存：切到群聊/看板等页面再切回、或刷新页面后，
 // 角色直接出现在离开时的位置与姿势，不重新行走、不重新坐下；
-// 相机视角、选中角色、茶水角轮换计时一并保存。
+// 相机视角、选中角色、空闲活动（去哪活动/到何时）一并保存。
 //
 // 两层存储：模块级缓存（同一次打开内切页，精确恢复）+
 // localStorage 快照（刷新后恢复）。快照带版本号与场景保存时间，
@@ -31,12 +31,24 @@ export interface CameraSnapshot {
   patrolT: number;
 }
 
+// 旧版茶水角轮换快照：只读兼容，迁移为空闲活动（喝茶的人续上）
 export interface TeaSnapshot {
   teaRoleId: number | null;
   teaUntil: number;
   lastTeaEndAt: [number, number][];
   lastAnyTeaEndAt: number;
   firstSeenIdleAt: [number, number][];
+}
+
+// 空闲活动快照：每位空闲角色当前活动/槽位/结束时刻/连续次数。
+// 切页/刷新回来按真实时刻推进：没到期的原地续上，已到期的直接
+// 换新活动落位，不重演走路。
+export interface IdleSnapshotEntry {
+  roleId: number;
+  activity: string; // phone/tea/read/rest
+  slot: number;
+  until: number;
+  repeat: number;
 }
 
 export interface HallSnapshot {
@@ -47,12 +59,13 @@ export interface HallSnapshot {
   camera: CameraSnapshot | null;
   selectedId: number | null;
   tea: TeaSnapshot | null;
+  idle: IdleSnapshotEntry[] | null;
 }
 
 const STORAGE_KEY = "aegisforge:hall-state:v1";
 // 快照超过这个时长，行走中的角色视为早已到达，直接落位到槽位；
-// 已就座/站定的角色位置不受影响，相机/选中/茶水角计时照常恢复
-// （茶水角到期由 advanceTea 按真实时间推进）。
+// 已就座/站定的角色位置不受影响，相机/选中/空闲活动照常恢复
+// （活动到期由 idle-activity 按真实时间推进）。
 export const SCENE_SNAPSHOT_FRESH_MS = 10 * 60 * 1000;
 
 let cache: HallSnapshot | null = null;
@@ -133,6 +146,24 @@ function sanitizeTea(raw: unknown): TeaSnapshot | null {
   };
 }
 
+function sanitizeIdle(raw: unknown): IdleSnapshotEntry[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: IdleSnapshotEntry[] = [];
+  for (const item of raw.slice(0, 128)) {
+    if (!item || typeof item !== "object") continue;
+    const e = item as Record<string, unknown>;
+    if (!isNum(e.roleId) || typeof e.activity !== "string") continue;
+    if (!["phone", "tea", "read", "rest"].includes(e.activity)) continue;
+    out.push({
+      roleId: e.roleId, activity: e.activity,
+      slot: isNum(e.slot) ? clamp(Math.floor(e.slot), 0, 7) : 0,
+      until: isNum(e.until) ? e.until : 0,
+      repeat: isNum(e.repeat) ? clamp(Math.floor(e.repeat), 0, 9) : 1,
+    });
+  }
+  return out;
+}
+
 function sanitize(raw: unknown): HallSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const s = raw as Record<string, unknown>;
@@ -152,6 +183,7 @@ function sanitize(raw: unknown): HallSnapshot | null {
     camera: sanitizeCamera(s.camera),
     selectedId: isNum(s.selectedId) ? s.selectedId : null,
     tea: sanitizeTea(s.tea),
+    idle: sanitizeIdle(s.idle),
   };
 }
 
@@ -180,7 +212,7 @@ function ensureCache(): HallSnapshot {
   if (!cache) {
     cache = loadHallSnapshot() ?? {
       version: 1, savedAt: 0, sceneSavedAt: 0,
-      sprites: [], camera: null, selectedId: null, tea: null,
+      sprites: [], camera: null, selectedId: null, tea: null, idle: null,
     };
   }
   return cache;
@@ -203,9 +235,10 @@ export function saveHallSelected(selectedId: number | null) {
   persist();
 }
 
-export function saveHallTea(tea: TeaSnapshot) {
+export function saveHallIdle(idle: IdleSnapshotEntry[]) {
   const snap = ensureCache();
-  snap.tea = tea;
+  snap.idle = idle;
+  snap.tea = null; // 已迁移到空闲活动，旧轮换快照不再保留
   snap.savedAt = Date.now();
   persist();
 }
